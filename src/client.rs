@@ -983,7 +983,7 @@ impl Client {
         let status = res.status();
         let headers = res.headers().clone();
         let effective_url = response_url(&res, &url);
-        let body = transport::collect(res.into_body()).await?;
+        let body = transport::collect_metadata(res.into_body()).await?;
 
         validate_registry_response(status, &body, &effective_url)?;
 
@@ -1170,7 +1170,7 @@ impl Client {
         let status = response.status();
         if !status.is_success() {
             let effective_url = response_url(&response, &url);
-            let body = transport::collect(response.into_body()).await?;
+            let body = transport::collect_metadata(response.into_body()).await?;
             return validate_registry_response(status, &body, &effective_url);
         }
         let mut stream = response.into_body().into_data_stream();
@@ -1979,6 +1979,7 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
             match serde_json::from_slice::<OciEnvelope>(body) {
                 // According to the OCI spec, we should see an error in the message body.
                 Ok(envelope) => OciDistributionError::RegistryError {
+                    code: s.as_u16(),
                     envelope,
                     url: url.to_string(),
                 },
@@ -2748,7 +2749,13 @@ mod test {
         )
         .expect_err("4xx should be an error");
         match err {
-            OciDistributionError::RegistryError { envelope, .. } => {
+            OciDistributionError::RegistryError {
+                code,
+                envelope,
+                url,
+            } => {
+                assert_eq!(code, StatusCode::CONFLICT.as_u16());
+                assert_eq!(url, "https://example.com");
                 assert_eq!(
                     OciErrorCode::Other("ARTIFACT_LOCKED".to_string()),
                     envelope.errors[0].code

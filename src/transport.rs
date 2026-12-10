@@ -304,6 +304,22 @@ pub(crate) async fn collect(body: Body) -> Result<Bytes, OciDistributionError> {
     Ok(body.collect().await.map_err(into_oci_error)?.to_bytes())
 }
 
+/// Maximum buffered response size for manifest and blob-error metadata.
+const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads bounded registry metadata without buffering successful blob transfers.
+pub(crate) async fn collect_metadata(body: Body) -> Result<Bytes, OciDistributionError> {
+    collect_limited(body, MAX_METADATA_BYTES).await
+}
+
+async fn collect_limited(body: Body, limit: usize) -> Result<Bytes, OciDistributionError> {
+    Ok(http_body_util::Limited::new(body, limit)
+        .collect()
+        .await
+        .map_err(into_oci_error)?
+        .to_bytes())
+}
+
 /// Converts an error of a transport, or of a transport body, into an
 /// [`OciDistributionError`].
 pub(crate) fn into_oci_error(error: BoxError) -> OciDistributionError {
@@ -611,6 +627,39 @@ mod tests {
 
         let collected = body.collect().await.unwrap().to_bytes();
         assert_eq!(collected, Bytes::from_static(b"payload"));
+    }
+
+    #[tokio::test]
+    async fn metadata_collection_respects_byte_limit() {
+        let make_body = || {
+            stream_body(futures_util::stream::iter([
+                Ok::<_, OciDistributionError>(Bytes::from_static(b"pay")),
+                Ok(Bytes::from_static(b"load")),
+            ]))
+        };
+        assert_eq!(
+            super::collect_limited(make_body(), 7).await.unwrap(),
+            Bytes::from_static(b"payload")
+        );
+        assert!(super::collect_limited(make_body(), 6).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn metadata_collection_propagates_body_read_error() {
+        let body = stream_body(futures_util::stream::once(async {
+            Err::<Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "body read interrupted",
+            ))
+        }));
+        let error = super::collect_limited(body, 16).await.unwrap_err();
+        let OciDistributionError::TransportError(source) = error else {
+            panic!("expected transport error");
+        };
+        assert_eq!(
+            source.downcast::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]
