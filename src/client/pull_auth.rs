@@ -118,3 +118,15 @@ pub(super) async fn allowed_realm(registry: &Url, realm: &str) -> bool {
         _ => false,
     }
 }
+
+// The exchange result is shared, but each operation returns an owned error.
+pub(super) fn exchange_error(
+    error: &std::sync::Arc<crate::errors::OciDistributionError>,
+) -> crate::errors::OciDistributionError {
+    use crate::errors::OciDistributionError::*;
+    match error.as_ref() {
+        AuthenticationFailure(message) => AuthenticationFailure(message.clone()),
+        RegistryTokenDecodeError(message) => RegistryTokenDecodeError(message.clone()),
+        _ => TransportError(Box::new(error.clone())),
+    }
+}

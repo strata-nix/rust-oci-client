@@ -1,12 +1,14 @@
 //! Token cache for OCI registry authentication
 
+use crate::client::BearerChallenge;
+use crate::errors::OciDistributionError;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use oci_spec::distribution::Reference;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Weak};
+use tokio::sync::{OnceCell, RwLock};
 use tracing::{debug, warn};
 // On native targets, `web_time` is the same as `std::time`. On
 // `wasm32-unknown-unknown`, `std::time::SystemTime::now()` panics, but
@@ -100,17 +102,88 @@ impl TokenCacheKey {
     }
 }
 
-#[derive(Debug, Clone)]
-struct TokenCacheValue {
-    token: RegistryTokenType,
+pub(crate) struct TokenCacheValue {
+    pub(crate) token: RegistryTokenType,
     expiration: u64,
+    challenge: Option<BearerChallenge>,
+}
+
+impl TokenCacheValue {
+    pub(crate) fn new(token: RegistryTokenType, default_secs: usize) -> Self {
+        let expiration = match &token {
+            RegistryTokenType::Basic(..) => u64::MAX,
+            RegistryTokenType::Bearer(t) => {
+                bearer_token_cache_expiration(t.token(), default_secs, now_epoch_secs())
+                    .unwrap_or(0)
+            }
+        };
+        Self {
+            token,
+            expiration,
+            challenge: None,
+        }
+    }
+
+    // The registry is authoritative. Lifetime hints may only shorten the
+    // cache lifetime, and a bad hint must not prevent the initial replay.
+    pub(crate) fn grant(
+        token: RegistryToken,
+        default_secs: usize,
+        response: &str,
+        started: u64,
+        challenge: BearerChallenge,
+    ) -> Self {
+        #[derive(Deserialize)]
+        struct Lifetime {
+            expires_in: Option<u64>,
+            issued_at: Option<jiff::Timestamp>,
+        }
+        let expiration =
+            bearer_token_cache_expiration(token.token(), default_secs, started).unwrap_or(0);
+        let mut value = Self {
+            token: RegistryTokenType::Bearer(token),
+            expiration,
+            challenge: Some(challenge),
+        };
+        let Ok(lifetime) = serde_json::from_str::<Lifetime>(response) else {
+            value.expiration = 0;
+            return value;
+        };
+        if lifetime.expires_in.is_some() || lifetime.issued_at.is_some() {
+            let issued = lifetime
+                .issued_at
+                .map_or(started, |t| t.as_second().max(0) as u64);
+            let ttl = lifetime.expires_in.unwrap_or(default_secs as u64);
+            value.expiration = value
+                .expiration
+                .min(issued.min(started).saturating_add(ttl));
+        }
+        value
+    }
+}
+
+pub(crate) type PullFlight = OnceCell<Result<Arc<TokenCacheValue>, Arc<OciDistributionError>>>;
+
+#[derive(Default)]
+struct Slot {
+    cached: Option<Arc<TokenCacheValue>>,
+    // Only active requests own a flight. Cancellation or refusal never
+    // leaves a failed future or a credential in the cache.
+    flights: Vec<(BearerChallenge, Weak<PullFlight>)>,
+}
+
+impl Slot {
+    fn current(&self) -> Option<&Arc<TokenCacheValue>> {
+        self.cached
+            .as_ref()
+            .filter(|v| now_epoch_secs() < v.expiration)
+    }
 }
 
 #[derive(Clone)]
 /// A cache to hold authentication tokens
 pub struct TokenCache {
-    // (registry, repository, scope) -> (token, expiration)
-    tokens: Arc<RwLock<BTreeMap<TokenCacheKey, TokenCacheValue>>>,
+    tokens: Arc<RwLock<BTreeMap<TokenCacheKey, Slot>>>,
     /// Default token expiration in seconds, to use when claim doesn't specify a value
     pub default_expiration_secs: usize,
 }
@@ -130,21 +203,46 @@ impl TokenCache {
         op: RegistryOperation,
         token: RegistryTokenType,
     ) {
-        let expiration = match token {
-            RegistryTokenType::Basic(_, _) => u64::MAX,
-            RegistryTokenType::Bearer(ref t) => {
-                match bearer_token_cache_expiration(t.token(), self.default_expiration_secs) {
-                    Some(value) => value,
-                    None => return,
-                }
-            }
-        };
+        self.store(
+            reference,
+            op,
+            TokenCacheValue::new(token, self.default_expiration_secs),
+        )
+        .await;
+    }
+
+    pub(crate) async fn store(
+        &self,
+        reference: &Reference,
+        op: RegistryOperation,
+        value: TokenCacheValue,
+    ) {
+        let mut tokens = self.tokens.write().await;
         let key = TokenCacheKey::new(reference, op);
-        debug!(%key.registry, %key.repository, ?key.operation, %expiration, "Inserting token");
+        if now_epoch_secs() < value.expiration {
+            tokens.insert(
+                key,
+                Slot {
+                    cached: Some(Arc::new(value)),
+                    ..Default::default()
+                },
+            );
+        } else {
+            tokens.remove(&key);
+        }
+    }
+
+    pub(crate) async fn snapshot(
+        &self,
+        reference: &Reference,
+        op: RegistryOperation,
+    ) -> Option<Arc<TokenCacheValue>> {
         self.tokens
-            .write()
+            .read()
             .await
-            .insert(key, TokenCacheValue { token, expiration });
+            .get(&TokenCacheKey::new(reference, op))?
+            .current()
+            .cloned()
     }
 
     pub(crate) async fn get(
@@ -152,24 +250,69 @@ impl TokenCache {
         reference: &Reference,
         op: RegistryOperation,
     ) -> Option<RegistryTokenType> {
-        let key = TokenCacheKey::new(reference, op);
-        match self.tokens.read().await.get(&key) {
-            Some(TokenCacheValue {
-                ref token,
-                expiration,
-            }) => {
-                let epoch = now_epoch_secs();
-                if epoch > *expiration {
-                    debug!(%key.registry, %key.repository, ?key.operation, %expiration, miss=false, expired=true, "Fetching token");
-                    None
-                } else {
-                    debug!(%key.registry, %key.repository, ?key.operation, %expiration, miss=false, expired=false, "Fetching token");
-                    Some(token.clone())
-                }
+        self.snapshot(reference, op).await.map(|v| v.token.clone())
+    }
+
+    pub(crate) async fn pull_flight(
+        &self,
+        reference: &Reference,
+        rejected: Option<&Arc<TokenCacheValue>>,
+        challenge: &BearerChallenge,
+    ) -> Arc<PullFlight> {
+        let mut tokens = self.tokens.write().await;
+        let slot = tokens
+            .entry(TokenCacheKey::new(reference, RegistryOperation::Pull))
+            .or_default();
+        if let Some(current) = slot.current() {
+            if rejected.is_some_and(|old| Arc::ptr_eq(current, old)) {
+                slot.cached = None;
+            } else if current.challenge.as_ref() == Some(challenge) {
+                // An earlier 401 arrived after another reader already refreshed.
+                return Arc::new(OnceCell::new_with(Some(Ok(current.clone()))));
             }
-            None => {
-                debug!(%key.registry, %key.repository, ?key.operation, miss = true, "Fetching token");
-                None
+        }
+        let now = now_epoch_secs();
+        slot.flights.retain(|(_, weak)| {
+            let Some(flight) = weak.upgrade() else {
+                return false;
+            };
+            !matches!(flight.get(), Some(Ok(value)) if now >= value.expiration)
+        });
+        if let Some(flight) = slot
+            .flights
+            .iter()
+            .find(|(key, _)| key == challenge)
+            .and_then(|(_, weak)| weak.upgrade())
+        {
+            return flight;
+        }
+        let flight = Arc::new(OnceCell::new());
+        slot.flights
+            .push((challenge.clone(), Arc::downgrade(&flight)));
+        flight
+    }
+
+    pub(crate) async fn accept_pull(
+        &self,
+        reference: &Reference,
+        flight: &Arc<PullFlight>,
+        value: &Arc<TokenCacheValue>,
+    ) {
+        let mut tokens = self.tokens.write().await;
+        let key = TokenCacheKey::new(reference, RegistryOperation::Pull);
+        let Some(slot) = tokens.get_mut(&key) else {
+            return;
+        };
+        // Only the first successful replay may publish this generation.
+        // A delayed response cannot put a subsequently revoked token back.
+        if let Some(i) = slot
+            .flights
+            .iter()
+            .position(|(_, weak)| weak.ptr_eq(&Arc::downgrade(flight)))
+        {
+            slot.flights.swap_remove(i);
+            if slot.current().is_none() && now_epoch_secs() < value.expiration {
+                slot.cached = Some(value.clone());
             }
         }
     }
@@ -191,7 +334,11 @@ const MAX_TOKEN_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 /// an opaque string, as GHCR issues. This function returns `None` only when
 /// the token looks like a JWT but its payload is not valid base64 or valid
 /// JSON, because we then cannot tell how long the token lasts.
-fn bearer_token_cache_expiration(token_str: &str, default_expiration_secs: usize) -> Option<u64> {
+fn bearer_token_cache_expiration(
+    token_str: &str,
+    default_expiration_secs: usize,
+    started: u64,
+) -> Option<u64> {
     let mut parts = token_str.split('.');
     let (Some(_header), Some(payload), Some(_signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -203,7 +350,7 @@ fn bearer_token_cache_expiration(token_str: &str, default_expiration_secs: usize
             "Bearer token is not a JWT, assuming a {} seconds validity",
             default_expiration_secs
         );
-        return Some(default_expiration(default_expiration_secs));
+        return Some(default_expiration(started, default_expiration_secs));
     };
 
     // Registry tokens are opaque credentials. We only inspect the untrusted payload
@@ -211,15 +358,15 @@ fn bearer_token_cache_expiration(token_str: &str, default_expiration_secs: usize
     // useful here because the registry that issued the token also controls its lifetime.
     let payload = match URL_SAFE_NO_PAD.decode(payload) {
         Ok(payload) => payload,
-        Err(error) => {
-            warn!(?error, "Invalid bearer token payload encoding");
+        Err(_) => {
+            warn!("Invalid bearer token payload encoding");
             return None;
         }
     };
     let claims: BearerTokenClaims = match serde_json::from_slice(&payload) {
         Ok(claims) => claims,
-        Err(error) => {
-            warn!(?error, "Invalid bearer token payload");
+        Err(_) => {
+            warn!("Invalid bearer token payload");
             return None;
         }
     };
@@ -234,22 +381,22 @@ fn bearer_token_cache_expiration(token_str: &str, default_expiration_secs: usize
                 "Cannot extract expiration from token's claims, assuming a {} seconds validity",
                 default_expiration_secs
             );
-            default_expiration(default_expiration_secs)
+            default_expiration(started, default_expiration_secs)
         }
     };
 
     // Cap the cache TTL so that a token with a far-future or malicious `exp`
     // claim cannot pin a stale token in the cache indefinitely. The registry
     // still rejects an expired or revoked token on the next real request.
-    let max_exp = default_expiration(MAX_TOKEN_CACHE_TTL_SECS as usize);
+    let max_exp = started.saturating_add(MAX_TOKEN_CACHE_TTL_SECS);
     Some(exp.min(max_exp))
 }
 
-fn default_expiration(default_expiration_secs: usize) -> u64 {
-    now_epoch_secs() + default_expiration_secs as u64
+fn default_expiration(started: u64, default_expiration_secs: usize) -> u64 {
+    started.saturating_add((default_expiration_secs as u64).min(MAX_TOKEN_CACHE_TTL_SECS))
 }
 
-fn now_epoch_secs() -> u64 {
+pub(crate) fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("Time went backwards")
@@ -296,7 +443,7 @@ mod tests {
     #[test]
     fn cache_clock_drives_default_expiration() {
         let before = now_epoch_secs();
-        let expiration = default_expiration(60);
+        let expiration = default_expiration(now_secs(), 60);
         let after = now_epoch_secs();
 
         assert!(expiration >= before + 60);
@@ -307,7 +454,7 @@ mod tests {
     fn jwt_with_near_exp_uses_claims_expiration() {
         let exp = now_secs() + 3600;
         let token = make_jwt_with_exp(exp);
-        let cached_exp = bearer_token_cache_expiration(&token, 60)
+        let cached_exp = bearer_token_cache_expiration(&token, 60, now_secs())
             .expect("should return Some for valid JWT with exp");
         assert_eq!(cached_exp, exp);
     }
@@ -318,7 +465,7 @@ mod tests {
         // cached token for that long. We cap the cache TTL instead.
         let token = make_jwt_with_exp(9999999999);
         let before = now_secs();
-        let cached_exp = bearer_token_cache_expiration(&token, 60)
+        let cached_exp = bearer_token_cache_expiration(&token, 60, now_secs())
             .expect("should return Some for valid JWT with exp");
         let after = now_secs();
         assert!(cached_exp < 9999999999);
@@ -336,7 +483,7 @@ mod tests {
     #[case::five_part_jwe("a.b.c.d.e".to_string())]
     fn token_without_readable_exp_uses_default_expiration(#[case] token: String) {
         let before = now_secs();
-        let exp = bearer_token_cache_expiration(&token, 60)
+        let exp = bearer_token_cache_expiration(&token, 60, now_secs())
             .expect("should return Some with default expiration");
         let after = now_secs();
         assert!(exp >= before + 60);
@@ -357,7 +504,7 @@ mod tests {
     #[case::exp_float(URL_SAFE_NO_PAD.encode(br#"{"exp":1.5}"#))]
     fn malformed_jwt_payload_returns_none(#[case] payload: String) {
         let token = format!("e30.{payload}.signature");
-        assert!(bearer_token_cache_expiration(&token, 60).is_none());
+        assert!(bearer_token_cache_expiration(&token, 60, now_secs()).is_none());
     }
 
     #[tokio::test]

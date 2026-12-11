@@ -38,7 +38,10 @@ use crate::manifest::{
 };
 use crate::secrets::RegistryAuth;
 use crate::sha256_digest;
-use crate::token_cache::{RegistryOperation, RegistryToken, RegistryTokenType, TokenCache};
+use crate::token_cache::{
+    now_epoch_secs, RegistryOperation, RegistryToken, RegistryTokenType, TokenCache,
+    TokenCacheValue,
+};
 use crate::transport::{self, Transport};
 use crate::Reference;
 
@@ -201,6 +204,7 @@ impl Client {
         self.push_chunk_size = size;
     }
 
+    #[cfg(test)]
     pub(crate) async fn store_auth(&self, registry: &str, auth: RegistryAuth) {
         self.auth_store
             .write()
@@ -208,8 +212,21 @@ impl Client {
             .insert(registry.to_string(), auth);
     }
 
-    async fn is_stored_auth(&self, registry: &str) -> bool {
-        self.auth_store.read().await.contains_key(registry)
+    /// Bind a registry to its initial credentials without replacing an existing
+    /// binding. Returns false on a mismatch or contention, so callers can
+    /// conservatively use a fresh client without retaining another secret.
+    pub fn try_bind_auth(&self, registry: &str, auth: &RegistryAuth) -> bool {
+        if let Ok(store) = self.auth_store.try_read() {
+            if let Some(previous) = store.get(registry) {
+                return previous == auth;
+            }
+        }
+        self.auth_store.try_write().is_ok_and(|mut store| {
+            store
+                .entry(registry.to_owned())
+                .or_insert_with(|| auth.clone())
+                == auth
+        })
     }
 
     /// Store the authentication information for this registry if it's not already stored in the client.
@@ -221,8 +238,12 @@ impl Client {
     /// store the authentication information, you can call this method to store the authentication
     /// information manually.
     pub async fn store_auth_if_needed(&self, registry: &str, auth: &RegistryAuth) {
-        if !self.is_stored_auth(registry).await {
-            self.store_auth(registry, auth.clone()).await;
+        if !self.auth_store.read().await.contains_key(registry) {
+            self.auth_store
+                .write()
+                .await
+                .entry(registry.to_owned())
+                .or_insert_with(|| auth.clone());
         }
     }
 
@@ -238,8 +259,9 @@ impl Client {
             Some(token) => Some(token),
             None => {
                 let token = self._auth(reference, &auth, op).await.ok()??;
-                self.tokens.insert(reference, op, token.clone()).await;
-                Some(token)
+                let credential = token.token.clone();
+                self.tokens.store(reference, op, token).await;
+                Some(credential)
             }
         }
     }
@@ -273,27 +295,33 @@ impl Client {
         let Some(auth) = auth else {
             return first.send().await;
         };
-        let op = RegistryOperation::Pull;
-        if let Some(token) = self.tokens.get(image, op).await {
-            return first.apply_token(token)?.send().await;
-        }
         if matches!(auth, RegistryAuth::Bearer(_)) {
             return first.apply_credentials(&auth)?.send().await;
         }
-
+        let op = RegistryOperation::Pull;
+        let cached = self.tokens.snapshot(image, op).await;
+        let first = match &cached {
+            Some(value) => first.apply_token(value.token.clone())?,
+            None => first,
+        };
         let response = first.send().await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
 
         let retry = request()?;
-        let token = match pull_auth::challenge(&retry.url, &response) {
-            Some(pull_auth::Challenge::Basic) => {
+        match pull_auth::challenge(&retry.url, &response) {
+            Some(pull_auth::Challenge::Basic) if cached.is_none() => {
                 let RegistryAuth::Basic(user, password) = auth else {
                     return Ok(response);
                 };
                 drop(response);
-                RegistryTokenType::Basic(user, password)
+                let token = RegistryTokenType::Basic(user, password);
+                let result = retry.apply_token(token.clone())?.send().await?;
+                if result.status().is_success() {
+                    self.tokens.insert(image, op, token).await;
+                }
+                Ok(result)
             }
             Some(pull_auth::Challenge::Bearer(challenge)) => {
                 drop(response);
@@ -302,15 +330,30 @@ impl Client {
                         "untrusted registry token realm".into(),
                     ));
                 }
-                self.exchange_bearer(image, &auth, op, challenge).await?
+                // Only the exchange is shared. Each waiter validates its own
+                // challenge and replays its own resource request at most once.
+                let flight = self
+                    .tokens
+                    .pull_flight(image, cached.as_ref(), &challenge)
+                    .await;
+                let grant = flight
+                    .get_or_init(|| async {
+                        self.exchange_bearer(image, &auth, op, challenge)
+                            .await
+                            .map(Arc::new)
+                            .map_err(Arc::new)
+                    })
+                    .await
+                    .as_ref()
+                    .map_err(pull_auth::exchange_error)?;
+                let result = retry.apply_token(grant.token.clone())?.send().await?;
+                if result.status().is_success() {
+                    self.tokens.accept_pull(image, &flight, grant).await;
+                }
+                Ok(result)
             }
-            None => return Ok(response),
-        };
-        let result = retry.apply_token(token.clone())?.send().await?;
-        if result.status().is_success() {
-            self.tokens.insert(image, op, token).await;
+            _ => Ok(response),
         }
-        Ok(result)
     }
 
     /// Fetches the available Tags for the given Reference
@@ -684,27 +727,15 @@ impl Client {
     ) -> Result<Option<String>> {
         self.store_auth_if_needed(image.resolve_registry(), authentication)
             .await;
-        // preserve old caching behavior
-        match self._auth(image, authentication, operation).await {
-            Ok(Some(RegistryTokenType::Bearer(token))) => {
-                self.tokens
-                    .insert(image, operation, RegistryTokenType::Bearer(token.clone()))
-                    .await;
-                Ok(Some(token.token().to_string()))
-            }
-            Ok(Some(RegistryTokenType::Basic(username, password))) => {
-                self.tokens
-                    .insert(
-                        image,
-                        operation,
-                        RegistryTokenType::Basic(username, password),
-                    )
-                    .await;
-                Ok(None)
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        }
+        let Some(value) = self._auth(image, authentication, operation).await? else {
+            return Ok(None);
+        };
+        let token = match &value.token {
+            RegistryTokenType::Bearer(token) => Some(token.token().to_owned()),
+            RegistryTokenType::Basic(..) => None,
+        };
+        self.tokens.store(image, operation, value).await;
+        Ok(token)
     }
 
     /// Internal auth that retrieves token.
@@ -713,7 +744,7 @@ impl Client {
         image: &Reference,
         authentication: &RegistryAuth,
         operation: RegistryOperation,
-    ) -> Result<Option<RegistryTokenType>> {
+    ) -> Result<Option<TokenCacheValue>> {
         debug!("Authorizing for image: {:?}", image);
         // The version request will tell us where to go.
         let url = format!(
@@ -724,9 +755,12 @@ impl Client {
         debug!(?url);
 
         if let RegistryAuth::Bearer(token) = authentication {
-            return Ok(Some(RegistryTokenType::Bearer(RegistryToken::Token {
-                token: token.clone(),
-            })));
+            return Ok(Some(TokenCacheValue::new(
+                RegistryTokenType::Bearer(RegistryToken::Token {
+                    token: token.clone(),
+                }),
+                self.tokens.default_expiration_secs,
+            )));
         }
 
         let res = self.request(Method::GET, &url)?.send().await?;
@@ -740,9 +774,9 @@ impl Client {
             Err(e) => {
                 debug!(error = ?e, "Falling back to HTTP Basic Auth");
                 if let RegistryAuth::Basic(username, password) = authentication {
-                    return Ok(Some(RegistryTokenType::Basic(
-                        username.to_string(),
-                        password.to_string(),
+                    return Ok(Some(TokenCacheValue::new(
+                        RegistryTokenType::Basic(username.to_string(), password.to_string()),
+                        self.tokens.default_expiration_secs,
                     )));
                 }
                 return Ok(None);
@@ -760,7 +794,7 @@ impl Client {
         authentication: &RegistryAuth,
         operation: RegistryOperation,
         challenge: BearerChallenge,
-    ) -> Result<RegistryTokenType> {
+    ) -> Result<TokenCacheValue> {
         // Keep the requested scope aligned with the cache key, regardless of
         // additional permissions advertised by a resource challenge.
         let scope = match operation {
@@ -771,14 +805,13 @@ impl Client {
         let realm = challenge.realm.as_ref();
         let service = challenge.service.as_ref();
 
-        // TODO: At some point in the future, we should support sending a secret to the
-        // server for auth. This particular workflow is for read-only public auth.
-        debug!(?realm, ?service, ?scope, "Making authentication call");
+        debug!(?scope, "Making authentication call");
 
         let mut request = self.request(Method::GET, realm)?.query("scope", &scope);
         if let Some(service) = service {
             request = request.query("service", service);
         }
+        let started = now_epoch_secs();
         let auth_res = request.apply_credentials(authentication)?.send().await?;
 
         match auth_res.status() {
@@ -788,11 +821,17 @@ impl Client {
                 let token: RegistryToken = serde_json::from_str(&text)
                     .map_err(|e| OciDistributionError::RegistryTokenDecodeError(e.to_string()))?;
                 debug!("Successfully authorized for image '{:?}'", image);
-                Ok(RegistryTokenType::Bearer(token))
+                Ok(TokenCacheValue::grant(
+                    token,
+                    self.tokens.default_expiration_secs,
+                    &text,
+                    started,
+                    challenge,
+                ))
             }
             _ => {
                 let reason = response_text(auth_res).await?;
-                debug!("Failed to authenticate for image '{:?}': {}", image, reason);
+                debug!("Failed to authenticate for image '{:?}'", image);
                 Err(OciDistributionError::AuthenticationFailure(reason))
             }
         }
@@ -2731,7 +2770,7 @@ impl ClientProtocol {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BearerChallenge {
     pub realm: Box<str>,
     pub service: Option<String>,

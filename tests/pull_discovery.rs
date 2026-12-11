@@ -324,3 +324,143 @@ async fn no_credentials_without_an_effective_challenge_url() {
         Err(Error::UnauthorizedError { .. })
     ));
 }
+
+async fn seed(client: &Client) {
+    client
+        .tokens
+        .insert(
+            &image(),
+            RegistryOperation::Pull,
+            RegistryTokenType::Bearer(RegistryToken::Token {
+                token: "old".into(),
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn cached_bearer_refreshes_once_then_reuses_the_replacement() {
+    let client = registry(|step, req| match step {
+        0 => {
+            assert_eq!(req.headers()[AUTHORIZATION], "Bearer old");
+            challenge(MANIFEST, BEARER)
+        }
+        1 => {
+            assert_eq!(req.uri().path(), "/token");
+            assert_eq!(req.headers()[AUTHORIZATION], BASIC);
+            Response::new(Body::from(r#"{"access_token":"new","expires_in":300}"#))
+        }
+        2 | 3 => {
+            assert_eq!(req.uri(), MANIFEST);
+            assert_eq!(req.headers()[AUTHORIZATION], "Bearer new");
+            Response::new(Body::from("private"))
+        }
+        _ => panic!("unexpected request"),
+    });
+    seed(&client).await;
+    for _ in 0..2 {
+        client
+            .pull_manifest_raw(&image(), &credentials(), &[])
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn rejected_replacement_is_terminal_and_does_not_restore_old_token() {
+    let client = registry(|step, req| match step {
+        0 | 2 => {
+            assert_eq!(
+                req.headers()[AUTHORIZATION],
+                if step == 0 {
+                    "Bearer old"
+                } else {
+                    "Bearer new"
+                }
+            );
+            challenge(MANIFEST, BEARER)
+        }
+        1 => Response::new(Body::from(r#"{"token":"new"}"#)),
+        3 => {
+            assert!(!req.headers().contains_key(AUTHORIZATION));
+            Response::new(Body::from("public"))
+        }
+        _ => panic!("unexpected request"),
+    });
+    seed(&client).await;
+    assert!(matches!(
+        client
+            .pull_manifest_raw(&image(), &credentials(), &[])
+            .await,
+        Err(Error::UnauthorizedError { .. })
+    ));
+    let (body, _) = client
+        .pull_manifest_raw(&image(), &credentials(), &[])
+        .await
+        .unwrap();
+    assert_eq!(body, "public");
+}
+
+#[tokio::test]
+async fn cached_token_never_bypasses_challenge_validation_or_downgrades_to_basic() {
+    for (effective, challenge_header) in [
+        ("https://other.example/v2/cache/manifests/latest", BEARER),
+        ("https://registry.example/v2/other/manifests/latest", BEARER),
+        (MANIFEST, r#"Bearer realm="http://registry.example/token""#),
+        (MANIFEST, r#"Basic realm="registry""#),
+    ] {
+        let client = registry(move |step, req| {
+            assert_eq!(step, 0);
+            assert_eq!(req.headers()[AUTHORIZATION], "Bearer old");
+            challenge(effective, challenge_header)
+        });
+        seed(&client).await;
+        assert!(matches!(
+            client
+                .pull_manifest_raw(&image(), &credentials(), &[])
+                .await,
+            Err(Error::UnauthorizedError { .. } | Error::AuthenticationFailure(_))
+        ));
+    }
+    let client = registry(|step, _| {
+        assert_eq!(step, 0);
+        challenge(MANIFEST, BEARER)
+    });
+    assert!(matches!(
+        client
+            .pull_manifest_raw(&image(), &RegistryAuth::Bearer("supplied".into()), &[])
+            .await,
+        Err(Error::UnauthorizedError { .. })
+    ));
+}
+
+#[tokio::test]
+async fn expired_or_unusable_lifetimes_do_not_survive_the_operation() {
+    for body in [
+        r#"{"token":"read","expires_in":0}"#,
+        r#"{"token":"read","expires_in":60,"issued_at":"2000-01-01T00:00:00Z"}"#,
+        r#"{"token":"read","expires_in":-1}"#,
+        r#"{"token":"read","issued_at":"invalid"}"#,
+        r#"{"token":"e30.eyJleHAiOjF9.x","expires_in":300}"#,
+        r#"{"token":"bad.!!!.jwt"}"#,
+    ] {
+        let client = registry(move |step, req| match step {
+            0 | 3 => {
+                assert!(!req.headers().contains_key(AUTHORIZATION));
+                challenge(MANIFEST, BEARER)
+            }
+            1 | 4 => Response::new(Body::from(body)),
+            2 | 5 => {
+                assert!(req.headers().contains_key(AUTHORIZATION));
+                Response::new(Body::from("private"))
+            }
+            _ => panic!("unexpected request"),
+        });
+        for _ in 0..2 {
+            client
+                .pull_manifest_raw(&image(), &credentials(), &[])
+                .await
+                .unwrap();
+        }
+    }
+}
