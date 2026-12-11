@@ -1,0 +1,326 @@
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use http::header::{ACCEPT, AUTHORIZATION, RANGE, WWW_AUTHENTICATE};
+use http::{Method, Response, StatusCode};
+use oci_client::errors::OciDistributionError as Error;
+use oci_client::secrets::RegistryAuth;
+use oci_client::token_cache::{RegistryToken, RegistryTokenType};
+use oci_client::transport::{self, Body, EffectiveUrl};
+use oci_client::{Client, Reference, RegistryOperation};
+use tower::service_fn;
+
+const BLOB: &str = "sha256:7b24cf3d897fd680e0258c1c7c23db50a5428581ed1785c08de505c381b4c4b5";
+const ANON: RegistryAuth = RegistryAuth::Anonymous;
+const MANIFEST: &str = "https://registry.example/v2/cache/manifests/latest";
+const BEARER: &str = r#"Bearer realm="https://192.0.2.1/token",service="registry",scope="repository:other:pull,push""#;
+const BASIC: &str = "Basic dXNlcjpwYXNz";
+
+fn image() -> Reference {
+    "registry.example/cache:latest".parse().unwrap()
+}
+
+fn credentials() -> RegistryAuth {
+    RegistryAuth::Basic("user".into(), "pass".into())
+}
+
+fn registry(
+    handler: impl Fn(usize, transport::Request) -> transport::Response + Clone + Send + Sync + 'static,
+) -> Client {
+    let seen = Arc::new(AtomicUsize::new(0));
+    Client::new_with_transport(
+        Default::default(),
+        service_fn(move |req| {
+            let step = seen.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Ok::<_, Infallible>(handler(step, req)))
+        }),
+    )
+}
+
+fn challenge(url: &str, header: &str) -> transport::Response {
+    Response::builder()
+        .status(401)
+        .extension(EffectiveUrl(url.parse().unwrap()))
+        .header(WWW_AUTHENTICATE, header)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn public_reads_skip_discovery_even_on_fresh_clients() {
+    for _ in 0..2 {
+        let client = registry(|step, req| {
+            assert!(!req.headers().contains_key(AUTHORIZATION));
+            match step {
+                0 => {
+                    assert_eq!(req.uri(), MANIFEST);
+                    assert_eq!(req.headers()[ACCEPT], "application/json");
+                    Response::new(Body::from("{}"))
+                }
+                1 | 2 => {
+                    assert_eq!(req.uri().path(), format!("/v2/cache/blobs/{BLOB}"));
+                    assert_eq!(
+                        req.method(),
+                        if step == 1 { Method::HEAD } else { Method::GET }
+                    );
+                    Response::new(Body::from("blob content"))
+                }
+                _ => panic!("unexpected request"),
+            }
+        });
+        client
+            .pull_manifest_raw(&image(), &ANON, &["application/json"])
+            .await
+            .unwrap();
+        assert!(client.blob_exists(&image(), BLOB).await.unwrap());
+        let mut body = Vec::new();
+        client.pull_blob(&image(), BLOB, &mut body).await.unwrap();
+        assert_eq!(body, b"blob content");
+    }
+}
+
+#[tokio::test]
+async fn only_explicit_auth_probes_a_public_registry() {
+    let client = registry(|step, req| {
+        assert!(!req.headers().contains_key(AUTHORIZATION));
+        match step {
+            0 => assert_eq!(req.uri().path(), "/v2/"),
+            1 => assert_eq!(req.method(), Method::HEAD),
+            _ => panic!("redundant request"),
+        }
+        Response::new(Body::empty())
+    });
+    client
+        .auth(&image(), &ANON, RegistryOperation::Pull)
+        .await
+        .unwrap();
+    assert!(client.blob_exists(&image(), BLOB).await.unwrap());
+}
+
+#[tokio::test]
+async fn basic_retries_the_same_range_once_and_preserves_terminal_401() {
+    let client = registry(|step, req| {
+        assert_eq!(req.method(), Method::GET);
+        assert_eq!(req.uri().path(), format!("/v2/cache/blobs/{BLOB}"));
+        assert_eq!(req.headers()[RANGE], "bytes=2-5");
+        assert!(req.headers().contains_key(ACCEPT));
+        match step {
+            0 => assert!(!req.headers().contains_key(AUTHORIZATION)),
+            1 => {
+                assert_eq!(req.headers()[AUTHORIZATION], BASIC);
+                assert!(req.headers()[AUTHORIZATION].is_sensitive());
+            }
+            _ => panic!("unbounded retry"),
+        }
+        challenge(
+            &format!("{}?canonical={step}", req.uri()),
+            r#"Basic realm="registry""#,
+        )
+    });
+    client
+        .store_auth_if_needed(image().resolve_registry(), &credentials())
+        .await;
+    assert!(
+        matches!(client.pull_blob_stream_partial(&image(), BLOB, 2, Some(4)).await,
+        Err(Error::UnauthorizedError {url}) if url.ends_with("?canonical=1"))
+    );
+}
+
+#[tokio::test]
+async fn operation_token_is_local_to_client_registry_repository_and_operation() {
+    for auth in [ANON, credentials()] {
+        let anonymous = auth == ANON;
+        let client = registry(move |step, req| match step {
+            0 => {
+                assert!(!req.headers().contains_key(AUTHORIZATION));
+                assert_eq!(req.uri(), MANIFEST);
+                challenge(MANIFEST, BEARER)
+            }
+            1 => {
+                assert_eq!(
+                    req.uri(),
+                    "https://192.0.2.1/token?scope=repository%3Acache%3Apull&service=registry"
+                );
+                if anonymous {
+                    assert!(!req.headers().contains_key(AUTHORIZATION));
+                } else {
+                    assert_eq!(req.headers()[AUTHORIZATION], BASIC);
+                    assert!(req.headers()[AUTHORIZATION].is_sensitive());
+                }
+                Response::new(Body::from(r#"{"token":"read"}"#))
+            }
+            2 | 3 => {
+                assert_eq!(req.uri(), MANIFEST);
+                assert_eq!(req.headers()[AUTHORIZATION], "Bearer read");
+                assert!(req.headers()[AUTHORIZATION].is_sensitive());
+                Response::new(Body::from("private"))
+            }
+            4 | 5 => {
+                assert!(!req.headers().contains_key(AUTHORIZATION));
+                Response::new(Body::from("public"))
+            }
+            _ => panic!("unexpected request"),
+        });
+        client
+            .tokens
+            .insert(
+                &image(),
+                RegistryOperation::Push,
+                RegistryTokenType::Bearer(RegistryToken::Token {
+                    token: "write".into(),
+                }),
+            )
+            .await;
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .pull_manifest_raw(&image(), &auth, &[])
+                    .await
+                    .unwrap()
+                    .0,
+                "private"
+            );
+        }
+        for other in [
+            "registry.example/other:latest",
+            "registry.example:444/cache:latest",
+        ] {
+            let reference = other.parse().unwrap();
+            assert_eq!(
+                client
+                    .pull_manifest_raw(&reference, &auth, &[])
+                    .await
+                    .unwrap()
+                    .0,
+                "public"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn denied_missing_and_untrusted_challenges_are_terminal() {
+    for (status, effective, header) in [
+        (403, MANIFEST, BEARER),
+        (404, MANIFEST, BEARER),
+        (
+            401,
+            "https://other.example/v2/cache/manifests/latest",
+            BEARER,
+        ),
+        (
+            401,
+            "https://registry.example:444/v2/cache/manifests/latest",
+            BEARER,
+        ),
+        (
+            401,
+            "http://registry.example/v2/cache/manifests/latest",
+            BEARER,
+        ),
+        (
+            401,
+            "https://registry.example/v2/other/manifests/latest",
+            r#"Basic realm="registry""#,
+        ),
+        (401, MANIFEST, r#"Bearer service="missing-realm""#),
+        (
+            401,
+            "https://registry.example/v2/cache/manifests/latest?ns=other",
+            BEARER,
+        ),
+        (401, MANIFEST, "Unknown"),
+        (401, MANIFEST, ""),
+    ] {
+        let client = registry(move |step, req| {
+            assert_eq!(step, 0);
+            assert_eq!(req.uri(), MANIFEST);
+            assert!(!req.headers().contains_key(AUTHORIZATION));
+            let mut response = challenge(effective, header);
+            *response.status_mut() = StatusCode::from_u16(status).unwrap();
+            response
+        });
+        let err = client
+            .pull_manifest_raw(&image(), &credentials(), &[])
+            .await
+            .unwrap_err();
+        match err {
+            Error::UnauthorizedError { url } => {
+                assert_eq!(status, 401);
+                assert_eq!(url, effective);
+            }
+            Error::ServerError { code, .. } => assert_eq!(code, status),
+            _ => panic!("unexpected error: {err}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn unsafe_realms_never_receive_a_request() {
+    for realm in [
+        "http://registry.example/token",
+        "ftp://registry.example/token",
+        "https://user@registry.example/token",
+        "https://registry.example/token?scope=repository:other:push",
+        "https://127.0.0.1/token",
+        "https://[::1]/token",
+        "https://[::ffff:127.0.0.1]/token",
+        "https://[64:ff9b::7f00:1]/token",
+        "https://[2002:7f00:1::]/token",
+        "https://169.254.169.254/token",
+        "https://localhost/token",
+    ] {
+        let client = registry(move |step, req| {
+            assert_eq!(step, 0);
+            assert_eq!(req.uri(), MANIFEST);
+            assert!(!req.headers().contains_key(AUTHORIZATION));
+            challenge(MANIFEST, &format!(r#"Bearer realm="{realm}""#))
+        });
+        assert!(
+            matches!(
+                client
+                    .pull_manifest_raw(&image(), &credentials(), &[])
+                    .await,
+                Err(Error::AuthenticationFailure(_))
+            ),
+            "{realm}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn token_refusal_does_not_become_a_cache_miss_or_anonymous_retry() {
+    let client = registry(|step, req| match step {
+        0 => challenge(MANIFEST, BEARER),
+        1 => {
+            assert_eq!(req.uri().host(), Some("192.0.2.1"));
+            Response::builder()
+                .status(403)
+                .body(Body::from("refused"))
+                .unwrap()
+        }
+        _ => panic!("unexpected retry"),
+    });
+    assert!(
+        matches!(client.pull_manifest_raw(&image(), &credentials(), &[]).await,
+        Err(Error::AuthenticationFailure(reason)) if reason == "refused")
+    );
+}
+
+#[tokio::test]
+async fn no_credentials_without_an_effective_challenge_url() {
+    let client = registry(|step, req| {
+        assert_eq!(step, 0);
+        assert!(!req.headers().contains_key(AUTHORIZATION));
+        let mut response = challenge(MANIFEST, BEARER);
+        response.extensions_mut().remove::<EffectiveUrl>();
+        response
+    });
+    assert!(matches!(
+        client
+            .pull_manifest_raw(&image(), &credentials(), &[])
+            .await,
+        Err(Error::UnauthorizedError { .. })
+    ));
+}

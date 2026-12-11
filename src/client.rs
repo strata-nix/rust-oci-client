@@ -42,6 +42,8 @@ use crate::token_cache::{RegistryOperation, RegistryToken, RegistryTokenType, To
 use crate::transport::{self, Transport};
 use crate::Reference;
 
+mod pull_auth;
+
 pub use crate::{
     DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_TOKEN_EXPIRATION_SECS,
 };
@@ -53,14 +55,10 @@ use crate::{DEFAULT_USER_AGENT, MIME_TYPES_DISTRIBUTION_MANIFEST, PUSH_CHUNK_MAX
 /// specification. DockerHub is one example, as are ACR and GCR. This client
 /// provides a native Rust implementation for pulling OCI images.
 ///
-/// Some OCI registries support completely anonymous access. But most require
-/// at least an Oauth2 handshake. Typically, you will want to create a new
-/// client, and then run the `auth()` method, which will attempt to get
-/// a read-only bearer token. From there, pulling images can be done with
-/// the `pull_*` functions.
-///
-/// For true anonymous access, you can skip `auth()`. This is not recommended
-/// unless you are sure that the remote registry does not require Oauth2.
+/// Manifest and blob reads can answer the registry's authentication challenge
+/// directly. For a standalone blob read, first supply credentials (including
+/// anonymous access) with [`Client::store_auth_if_needed`]. An explicit
+/// [`Client::auth`] call still performs registry discovery.
 #[derive(Clone)]
 pub struct Client {
     config: Arc<ClientConfig>,
@@ -246,6 +244,75 @@ impl Client {
         }
     }
 
+    /// Send a bodyless manifest or blob read. Only its own 401 can trigger
+    /// a retry. Explicit auth and non-replayable writes retain their existing flow.
+    async fn send_pull<'a>(
+        &'a self,
+        image: &Reference,
+        request: impl Fn() -> Result<RequestBuilderWrapper<'a>>,
+    ) -> Result<transport::Response> {
+        let first = request()?;
+        // Fetch owns the DNS and redirect policy on wasm. Keep its existing
+        // authentication path rather than trusting an unverified realm.
+        if cfg!(target_arch = "wasm32") {
+            return first
+                .apply_auth(image, RegistryOperation::Pull)
+                .await?
+                .send()
+                .await;
+        }
+        if !first.targets_credential_registry(image)? {
+            return first.send().await;
+        }
+        let auth = self
+            .auth_store
+            .read()
+            .await
+            .get(image.resolve_registry())
+            .cloned();
+        let Some(auth) = auth else {
+            return first.send().await;
+        };
+        let op = RegistryOperation::Pull;
+        if let Some(token) = self.tokens.get(image, op).await {
+            return first.apply_token(token)?.send().await;
+        }
+        if matches!(auth, RegistryAuth::Bearer(_)) {
+            return first.apply_credentials(&auth)?.send().await;
+        }
+
+        let response = first.send().await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+
+        let retry = request()?;
+        let token = match pull_auth::challenge(&retry.url, &response) {
+            Some(pull_auth::Challenge::Basic) => {
+                let RegistryAuth::Basic(user, password) = auth else {
+                    return Ok(response);
+                };
+                drop(response);
+                RegistryTokenType::Basic(user, password)
+            }
+            Some(pull_auth::Challenge::Bearer(challenge)) => {
+                drop(response);
+                if !pull_auth::allowed_realm(&retry.url, &challenge.realm).await {
+                    return Err(OciDistributionError::AuthenticationFailure(
+                        "untrusted registry token realm".into(),
+                    ));
+                }
+                self.exchange_bearer(image, &auth, op, challenge).await?
+            }
+            None => return Ok(response),
+        };
+        let result = retry.apply_token(token.clone())?.send().await?;
+        if result.status().is_success() {
+            self.tokens.insert(image, op, token).await;
+        }
+        Ok(result)
+    }
+
     /// Fetches the available Tags for the given Reference
     ///
     /// The client will check if it's already been authenticated and if
@@ -333,10 +400,7 @@ impl Client {
     pub async fn blob_exists(&self, image: &Reference, digest: &str) -> Result<bool> {
         let url = self.config.to_v2_blob_url(image, digest);
         let res = self
-            .request(Method::HEAD, &url)?
-            .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .send()
+            .send_pull(image, || self.request(Method::HEAD, &url))
             .await?;
 
         match res.status() {
@@ -685,7 +749,20 @@ impl Client {
             }
         };
 
-        // Allow for either push or pull authentication
+        self.exchange_bearer(image, authentication, operation, challenge)
+            .await
+            .map(Some)
+    }
+
+    async fn exchange_bearer(
+        &self,
+        image: &Reference,
+        authentication: &RegistryAuth,
+        operation: RegistryOperation,
+        challenge: BearerChallenge,
+    ) -> Result<RegistryTokenType> {
+        // Keep the requested scope aligned with the cache key, regardless of
+        // additional permissions advertised by a resource challenge.
         let scope = match operation {
             RegistryOperation::Pull => format!("repository:{}:pull", image.repository()),
             RegistryOperation::Push => format!("repository:{}:pull,push", image.repository()),
@@ -711,7 +788,7 @@ impl Client {
                 let token: RegistryToken = serde_json::from_str(&text)
                     .map_err(|e| OciDistributionError::RegistryTokenDecodeError(e.to_string()))?;
                 debug!("Successfully authorized for image '{:?}'", image);
-                Ok(Some(RegistryTokenType::Bearer(token)))
+                Ok(RegistryTokenType::Bearer(token))
             }
             _ => {
                 let reason = response_text(auth_res).await?;
@@ -974,11 +1051,11 @@ impl Client {
         debug!("Pulling image manifest from {}", url);
 
         let res = self
-            .request(Method::GET, &url)?
-            .apply_accept(accepted_media_types)
-            .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .send()
+            .send_pull(image, || {
+                Ok(self
+                    .request(Method::GET, &url)?
+                    .apply_accept(accepted_media_types))
+            })
             .await?;
         let status = res.status();
         let headers = res.headers().clone();
@@ -1310,15 +1387,17 @@ impl Client {
         };
 
         let mut url = self.config.to_v2_blob_url(image, layer.digest);
-        let mut request = self
-            .request(Method::GET, &url)?
-            .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)
-            .apply_auth(image, RegistryOperation::Pull)
+        let mut response = self
+            .send_pull(image, || {
+                let mut request = self
+                    .request(Method::GET, &url)?
+                    .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST);
+                if let Some(range) = &range {
+                    request = request.header(RANGE, range);
+                }
+                Ok(request)
+            })
             .await?;
-        if let Some(range) = &range {
-            request = request.header(RANGE, range);
-        }
-        let mut response = request.send().await?;
 
         if let Some(urls) = &layer.urls {
             for alternate_url in urls {
@@ -2217,6 +2296,10 @@ impl<'a> RequestBuilderWrapper<'a> {
         let Some(token) = self.client.get_auth_token(image, op).await else {
             return Ok(self);
         };
+        self.apply_token(token)
+    }
+
+    fn apply_token(self, token: RegistryTokenType) -> Result<Self> {
         let authorization = match token {
             RegistryTokenType::Bearer(token) => {
                 debug!("Using bearer token authentication.");

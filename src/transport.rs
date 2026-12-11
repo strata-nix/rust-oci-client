@@ -19,16 +19,17 @@
 //! often redirect blob downloads to a CDN or to an object store. As a result,
 //! a transport that does not follow redirects cannot pull images.
 //!
-//! The default transport follows redirects with the default policy of reqwest.
+//! Native reqwest transports use [`registry_redirect_policy`] to constrain
+//! token redirects and redirects between repositories.
 //! A transport built on hyper can use
 //! [`tower_http::follow_redirect::FollowRedirectLayer`](https://docs.rs/tower-http/latest/tower_http/follow_redirect/struct.FollowRedirectLayer.html).
 //! If a redirect goes to a different origin (scheme, host and port), this
 //! layer removes the `Authorization` header, as reqwest does internally.
 //!
-//! If the transport follows a redirect, it can record the URL it ended on in
-//! an [`EffectiveUrl`] extension of the response. The client reads this URL
-//! for its error messages. If the response carries no such record, the
-//! client reports the requested URL instead. The default transport sets the
+//! Record the final response URL in an [`EffectiveUrl`] extension, even
+//! without a redirect. Native manifest and blob reads require it before
+//! answering a 401 challenge. Without it, the client returns the 401 and
+//! uses the requested URL in error messages. The default transport sets the
 //! `EffectiveUrl` extension on its own. `FollowRedirectLayer` records the
 //! final URL in a `tower_http::follow_redirect::RequestUri` extension
 //! instead. A transport built on `FollowRedirectLayer` must copy that URL
@@ -149,10 +150,9 @@ pub type Transport = BoxCloneSyncService<Request, Response, BoxError>;
 
 /// The URL that a response came from, after the transport followed redirects.
 ///
-/// When a transport follows one or more redirects, it can put this value in
-/// the extensions of its response. The client reads it for its error
-/// messages. If a response carries no `EffectiveUrl`, the client reports the
-/// requested URL instead.
+/// Native manifest and blob reads use this extension to validate the origin
+/// and path of an authentication challenge. Without it, they return the 401
+/// without sending credentials and use the requested URL for diagnostics.
 ///
 /// The default transport sets this extension on its own. A transport built
 /// on `tower_http::follow_redirect::FollowRedirectLayer` must copy the final
@@ -355,6 +355,35 @@ pub(crate) fn configured_transport(
     }
 }
 
+/// Redirect policy for native reqwest transports, including custom transports.
+/// Retains reqwest's redirect limit and cross-origin credential stripping.
+#[cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))]
+pub fn registry_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if let Some(first) = attempt.previous().first() {
+            let next = attempt.url();
+            // The distribution token exchange always adds a scope query.
+            // Keep every hop on the validated origin, including port and TLS.
+            if first.query_pairs().any(|(key, _)| key == "scope") && first.origin() != next.origin()
+            {
+                return attempt.error("registry token redirect changed origin");
+            }
+            // reqwest strips authorization across origins, but preserves it
+            // on the same origin. Do not follow a read into a different repo.
+            let parent = first.path().rsplit_once('/').map(|(path, _)| path);
+            if first.origin() == next.origin()
+                && first.path().starts_with("/v2/")
+                && next.path().starts_with("/v2/")
+                && parent.is_some_and(|p| p.ends_with("/manifests") || p.ends_with("/blobs"))
+                && next.path().rsplit_once('/').map(|(path, _)| path) != parent
+            {
+                return attempt.error("registry read redirect changed repository");
+            }
+        }
+        reqwest::redirect::Policy::default().redirect(attempt)
+    })
+}
+
 /// The default transport on native targets: a reqwest client.
 #[cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))]
 mod native {
@@ -366,14 +395,21 @@ mod native {
 
     /// Builds the default transport. This function does not use a client configuration.
     pub(super) fn default_transport() -> Transport {
-        from_reqwest(reqwest::Client::new())
+        from_reqwest(
+            reqwest::Client::builder()
+                .redirect(super::registry_redirect_policy())
+                .build()
+                .expect("cannot initialize default HTTP client"),
+        )
     }
 
     /// Builds the default transport from a client configuration.
     pub(super) fn configured_transport(
         config: &ClientConfig,
     ) -> Result<Transport, OciDistributionError> {
-        let mut client_builder = reqwest::Client::builder().user_agent(config.user_agent);
+        let mut client_builder = reqwest::Client::builder()
+            .redirect(super::registry_redirect_policy())
+            .user_agent(config.user_agent);
 
         #[cfg(any(
             feature = "native-tls",
