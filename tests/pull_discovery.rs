@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use http::header::{ACCEPT, AUTHORIZATION, RANGE, WWW_AUTHENTICATE};
 use http::{Method, Response, StatusCode};
-use oci_client::errors::OciDistributionError as Error;
+use oci_client::errors::{DigestError, OciDistributionError as Error};
 use oci_client::secrets::RegistryAuth;
 use oci_client::token_cache::{RegistryToken, RegistryTokenType};
 use oci_client::transport::{self, Body, EffectiveUrl};
@@ -77,6 +77,52 @@ async fn public_reads_skip_discovery_even_on_fresh_clients() {
         let mut body = Vec::new();
         client.pull_blob(&image(), BLOB, &mut body).await.unwrap();
         assert_eq!(body, b"blob content");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_blob_verifies_the_descriptor_and_any_distinct_header() {
+    const GOOD: &str = "blob content";
+    const OTHER: &str = "other blob content";
+    const GOOD_SHA512: &str = concat!(
+        "sha512:e057151a678881fbff3ea72fbc5f954c724dac8e72f557b42e5eca8703f7fb1c",
+        "0a4e6054c8e97c28d935c16ea7981d4da38a902655929e7c2f13c768664aab60"
+    );
+    const OTHER_SHA512: &str = concat!(
+        "sha512:d8e2c6643570f812a4a24630b63e35b6087890af1ac6ecb369287fb1ed901e5f",
+        "a55d36ffa1e34b8dd431d03aafb64ea8f333dece119e04d2da3e940663d29b36"
+    );
+    const OTHER_SHA256: &str =
+        "sha256:24505c810962e72a9dc67bc428ecc39f4e9a2166c5398b7aae547326a24773fe";
+
+    for (header, body, wrong_digest) in [
+        (BLOB, GOOD, None),
+        (GOOD_SHA512, GOOD, None),
+        (BLOB, OTHER, Some(OTHER_SHA256)),
+        (OTHER_SHA512, GOOD, Some(GOOD_SHA512)),
+        (OTHER_SHA256, GOOD, Some(BLOB)),
+    ] {
+        let client = registry(move |step, req| {
+            assert_eq!(step, 0);
+            assert_eq!(req.method(), Method::GET);
+            assert_eq!(req.uri().path(), format!("/v2/cache/blobs/{BLOB}"));
+            Response::builder()
+                .header("Docker-Content-Digest", header)
+                .body(Body::from(body))
+                .unwrap()
+        });
+        let mut bytes = Vec::new();
+        let result = client.pull_blob(&image(), BLOB, &mut bytes).await;
+        assert_eq!(bytes, body.as_bytes());
+        if let Some(wrong_digest) = wrong_digest {
+            assert!(matches!(
+                result.unwrap_err(),
+                Error::DigestError(DigestError::VerificationError { expected, actual })
+                    if expected == header && actual == wrong_digest
+            ));
+        } else {
+            result.unwrap();
+        }
     }
 }
 

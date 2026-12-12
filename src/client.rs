@@ -1278,12 +1278,12 @@ impl Client {
     ) -> Result<()> {
         let (response, url) = self.pull_blob_response(image, &layer, None, None).await?;
 
+        // The layer digest also verifies an identical Docker-Content-Digest header.
+        let layer_digest = layer.as_layer_descriptor().digest.to_string();
         let mut maybe_header_digester = digest_header_value(response.headers().clone())?
+            .filter(|digest| digest != &layer_digest)
             .map(|digest| Digester::new(&digest).map(|d| (d, digest)))
             .transpose()?;
-
-        // With a blob pull, we need to use the digest from the layer and not the image
-        let layer_digest = layer.as_layer_descriptor().digest.to_string();
         let mut layer_digester = Digester::new(&layer_digest)?;
 
         let status = response.status();
