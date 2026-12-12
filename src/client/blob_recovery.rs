@@ -1,0 +1,396 @@
+use std::{error::Error, future::Future, io, pin::pin, time::Duration};
+
+use futures_util::StreamExt;
+use http::{
+    header::{ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, RETRY_AFTER},
+    HeaderMap, StatusCode,
+};
+use http_body_util::BodyExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+use super::{registry_error, response_url, Client};
+use crate::{
+    digest::{digest_header_value, Digest, DigestError, Digester},
+    errors::{OciDistributionError, Result},
+    transport, Reference,
+};
+
+/// Recovery limits for a single authenticated blob pull.
+#[derive(Clone, Copy, Debug)]
+pub struct BlobRecovery {
+    /// Total attempts, including the initial request. Zero and one disable retries.
+    pub max_attempts: u32,
+    /// Allow a fresh GET to recover a partial body that did not advertise byte ranges.
+    pub replay_without_ranges: bool,
+    /// Treat known network timeouts as transient.
+    pub retry_timeouts: bool,
+}
+
+/// Information supplied to the caller's wait function before another attempt.
+#[derive(Clone, Copy, Debug)]
+pub struct BlobRetry {
+    /// One-based number of the failed attempt.
+    pub attempt: u32,
+    /// HTTP status for a retryable error response, if any.
+    pub status: Option<StatusCode>,
+    /// Server-specified minimum delay, if any.
+    pub retry_after: Option<Duration>,
+}
+
+impl Client {
+    /// Pull an identity-encoded registry blob with bounded recovery of transient reads.
+    ///
+    /// Use the registry and repository from `image`; alternate blob URLs are not used.
+    /// Supply credentials with [Client::store_auth_if_needed] as for a regular blob pull.
+    /// The caller controls retry delays through `wait_before_retry`, including honoring
+    /// any server delay. Dropping the returned future cancels the pull or its retry wait.
+    /// After an error or cancellation, the output may hold an unverified prefix. Only
+    /// a successful return verifies the complete digest and any declared size.
+    pub async fn pull_blob_with_recovery<W, Wait, Waiting>(
+        &self,
+        image: &Reference,
+        digest: &str,
+        declared_size: Option<u64>,
+        out: W,
+        recovery: BlobRecovery,
+        mut wait_before_retry: Wait,
+    ) -> Result<()>
+    where
+        W: AsyncWrite,
+        Wait: FnMut(BlobRetry) -> Waiting,
+        Waiting: Future<Output = ()>,
+    {
+        let url = self.config.to_v2_blob_url(image, digest);
+        let mut out = pin!(out);
+        let mut blob = Blob {
+            offset: 0,
+            total: declared_size,
+            accept_ranges: false,
+            digester: Digester::new(digest)?,
+            header_digest: None,
+        };
+        let mut range_requested = false;
+        let attempts = recovery.max_attempts.max(1);
+        for attempt in 1..=attempts {
+            range_requested |= blob.offset > 0 && blob.accept_ranges;
+            let range = range_requested.then(|| format!("bytes={}-", blob.offset));
+            let mut retry = BlobRetry {
+                attempt,
+                status: None,
+                retry_after: None,
+            };
+            let error = match self
+                .send_blob_get(image, &url, range.as_deref(), true)
+                .await
+            {
+                Ok(response) if response.status().is_success() => {
+                    let size =
+                        blob.response_size(response.status(), response.headers(), range_requested)?;
+                    blob.observe_digest(digest, digest_header_value(response.headers().clone())?)?;
+                    retry.retry_after = retry_after(response.headers());
+                    match blob.read(response.into_body(), size, out.as_mut()).await? {
+                        None => {
+                            blob.verify(digest)?;
+                            out.flush().await?;
+                            return Ok(());
+                        }
+                        Some(error) => error,
+                    }
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let effective_url = response_url(&response, url.as_str());
+                    if transient_status(status)
+                        && can_retry(attempt, attempts, &blob, recovery, range_requested)
+                    {
+                        retry.status = Some(status);
+                        retry.retry_after = retry_after(response.headers());
+                        drop(response);
+                        wait_before_retry(retry).await;
+                        continue;
+                    }
+                    // A broken terminal error body must not enter the retry loop
+                    // or turn a transport failure into a clean missing-object result.
+                    let body = transport::collect_metadata(response.into_body()).await?;
+                    return Err(registry_error(status, &body, &effective_url));
+                }
+                Err(error) => error,
+            };
+
+            if !can_retry(attempt, attempts, &blob, recovery, range_requested)
+                || !transient_read(&error, recovery.retry_timeouts)
+            {
+                return Err(error);
+            }
+            wait_before_retry(retry).await;
+        }
+        unreachable!("the last attempt always returns")
+    }
+}
+
+fn can_retry(attempt: u32, attempts: u32, blob: &Blob, policy: BlobRecovery, range: bool) -> bool {
+    attempt < attempts
+        && (blob.offset == 0
+            || (blob.total != Some(blob.offset)
+                && (range || blob.accept_ranges || policy.replay_without_ranges)))
+}
+
+fn transient_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500..=599) && !matches!(status.as_u16(), 501 | 505 | 511)
+}
+
+fn transient_read(error: &OciDistributionError, retry_timeouts: bool) -> bool {
+    let mut cause: Option<&(dyn Error + 'static)> = match error {
+        OciDistributionError::RequestError(error) if error.is_timeout() => return retry_timeouts,
+        OciDistributionError::RequestError(error)
+            if !error.is_redirect() && !error.is_builder() =>
+        {
+            Some(error)
+        }
+        // A custom transport may yield a typed socket error directly. Do not retry
+        // opaque service errors or errors from credential exchange or local writes.
+        OciDistributionError::TransportError(error) if error.is::<io::Error>() => {
+            Some(error.as_ref())
+        }
+        _ => None,
+    };
+    while let Some(error) = cause {
+        #[cfg(not(target_arch = "wasm32"))]
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return true;
+        }
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            match error.kind() {
+                io::ErrorKind::TimedOut => return retry_timeouts,
+                io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof => return true,
+                _ => {}
+            }
+        }
+        cause = error.source();
+    }
+    false
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let seconds = value.parse::<u32>().ok().map(u64::from).or_else(|| {
+        let date = jiff::fmt::rfc2822::parse(value).ok()?.timestamp();
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .ok()?;
+        Some(
+            date.as_second()
+                .max(0)
+                .unsigned_abs()
+                .saturating_sub(now.as_secs()),
+        )
+    })?;
+    Some(Duration::from_secs(seconds))
+}
+
+struct Blob {
+    offset: u64,
+    total: Option<u64>,
+    accept_ranges: bool,
+    digester: Digester,
+    header_digest: Option<(String, Digester)>,
+}
+
+struct ResponseSize {
+    length: Option<u64>,
+    replay_prefix: u64,
+}
+
+impl Blob {
+    fn response_size(
+        &mut self,
+        status: StatusCode,
+        headers: &HeaderMap,
+        range_requested: bool,
+    ) -> Result<ResponseSize> {
+        for encoding in headers.get_all(CONTENT_ENCODING) {
+            if !encoding.to_str()?.trim().eq_ignore_ascii_case("identity") {
+                return Err(invalid_blob("expected identity encoding for blob recovery"));
+            }
+        }
+        let content_length = headers
+            .get(CONTENT_LENGTH)
+            .map(|value| {
+                value
+                    .to_str()?
+                    .parse::<u64>()
+                    .map_err(|_| invalid_blob("invalid blob Content-Length"))
+            })
+            .transpose()?;
+
+        let length = if range_requested && status == StatusCode::PARTIAL_CONTENT {
+            let mut ranges = headers.get_all(CONTENT_RANGE).iter();
+            let total = ranges
+                .next()
+                .filter(|_| ranges.next().is_none())
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| range_total(value, self.offset))
+                .ok_or_else(|| invalid_blob("invalid blob Content-Range"))?;
+            self.observe_total(total)?;
+            let suffix = total - self.offset;
+            if content_length.is_some_and(|length| length != suffix) {
+                return Err(invalid_blob("blob range and Content-Length disagree"));
+            }
+            Some(suffix)
+        } else if !range_requested
+            && status == StatusCode::OK
+            && !headers.contains_key(CONTENT_RANGE)
+        {
+            if let Some(length) = content_length {
+                self.observe_total(length)?;
+            }
+            self.total
+        } else {
+            return Err(invalid_blob(
+                "unexpected HTTP status or range for blob recovery",
+            ));
+        };
+
+        self.accept_ranges = headers
+            .get(ACCEPT_RANGES)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("bytes"));
+        Ok(ResponseSize {
+            length,
+            replay_prefix: if range_requested { 0 } else { self.offset },
+        })
+    }
+
+    fn observe_total(&mut self, total: u64) -> Result<()> {
+        if total < self.offset || self.total.is_some_and(|expected| total != expected) {
+            return Err(invalid_blob(
+                "blob size differs from the declared or previous size",
+            ));
+        }
+        self.total = Some(total);
+        Ok(())
+    }
+
+    fn observe_digest(&mut self, digest: &str, header: Option<String>) -> Result<()> {
+        let Some(header) = header else { return Ok(()) };
+        if header == digest
+            || self
+                .header_digest
+                .as_ref()
+                .is_some_and(|(known, _)| known == &header)
+        {
+            return Ok(());
+        }
+        if Digest::new(&header)?.algorithm == Digest::new(digest)?.algorithm {
+            return Err(DigestError::VerificationError {
+                expected: digest.to_owned(),
+                actual: header,
+            }
+            .into());
+        }
+        if self.header_digest.is_some() || self.offset != 0 {
+            return Err(invalid_blob("blob digest header changed across attempts"));
+        }
+        let digester = Digester::new(&header)?;
+        self.header_digest = Some((header, digester));
+        Ok(())
+    }
+
+    // Only read-side transport failures leave through the inner Option. Output
+    // errors, framing inconsistencies and failed integrity checks are terminal.
+    async fn read(
+        &mut self,
+        body: transport::Body,
+        size: ResponseSize,
+        mut out: std::pin::Pin<&mut impl AsyncWrite>,
+    ) -> Result<Option<OciDistributionError>> {
+        let mut stream = body.into_data_stream();
+        let mut received = 0_u64;
+        let mut skip = size.replay_prefix;
+        let mut replay = (skip != 0).then(|| {
+            // The replay hash uses the same algorithm as the delivered prefix.
+            let mut prefix = self.digester.clone();
+            let expected = prefix.finalize();
+            (prefix, expected)
+        });
+        while let Some(item) = stream.next().await {
+            let mut bytes = match item {
+                Ok(bytes) => bytes,
+                Err(error) => return Ok(Some(transport::into_oci_error(error))),
+            };
+            received = received
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| invalid_blob("blob response overflows its size"))?;
+            if size.length.is_some_and(|expected| received > expected) {
+                return Err(invalid_blob("blob response exceeds its expected size"));
+            }
+            if skip != 0 {
+                let count = skip.min(bytes.len() as u64) as usize;
+                let (prefix, expected) = replay.as_mut().expect("replay state while skipping");
+                prefix.update(bytes.split_to(count));
+                skip -= count as u64;
+                if skip == 0 {
+                    verify_digest(expected, prefix.finalize())?;
+                }
+            }
+            let offset = self
+                .offset
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| invalid_blob("blob overflows its size"))?;
+            out.write_all(&bytes).await?;
+            self.digester.update(&bytes);
+            if let Some((_, digester)) = self.header_digest.as_mut() {
+                digester.update(&bytes);
+            }
+            self.offset = offset;
+        }
+
+        if skip != 0 || size.length.is_some_and(|expected| received != expected) {
+            return Err(invalid_blob("blob response ended before its expected size"));
+        }
+        Ok(None)
+    }
+
+    fn verify(&mut self, digest: &str) -> Result<()> {
+        if let Some((expected, digester)) = &mut self.header_digest {
+            verify_digest(expected, digester.finalize())?;
+        }
+        verify_digest(digest, self.digester.finalize())
+    }
+}
+
+fn range_total(value: &str, offset: u64) -> Option<u64> {
+    let (unit, value) = value.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = value.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let first = first.parse::<u64>().ok()?;
+    let last = last.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    (first == offset && first <= last && last.checked_add(1) == Some(total)).then_some(total)
+}
+
+fn verify_digest(expected: &str, actual: String) -> Result<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(DigestError::VerificationError {
+            expected: expected.to_owned(),
+            actual,
+        }
+        .into())
+    }
+}
+
+fn invalid_blob(message: &str) -> OciDistributionError {
+    OciDistributionError::SpecViolationError(message.to_owned())
+}

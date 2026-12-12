@@ -60,6 +60,7 @@ impl<'a> Digest<'a> {
 /// Helper wrapper around various digest algorithms to make it easier to use them with our blob
 /// utils. This has to be an enum because the digest algorithms aren't object safe so we can't box
 /// dynner them
+#[derive(Clone)]
 pub(crate) enum Digester {
     Sha256(sha2::Sha256),
     Sha384(sha2::Sha384),

@@ -45,7 +45,10 @@ use crate::token_cache::{
 use crate::transport::{self, Transport};
 use crate::Reference;
 
+mod blob_recovery;
 mod pull_auth;
+
+pub use blob_recovery::{BlobRecovery, BlobRetry};
 
 pub use crate::{
     DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_TOKEN_EXPIRATION_SECS,
@@ -1427,15 +1430,7 @@ impl Client {
 
         let mut url = self.config.to_v2_blob_url(image, layer.digest);
         let mut response = self
-            .send_pull(image, || {
-                let mut request = self
-                    .request(Method::GET, &url)?
-                    .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST);
-                if let Some(range) = &range {
-                    request = request.header(RANGE, range);
-                }
-                Ok(request)
-            })
+            .send_blob_get(image, &url, range.as_deref(), false)
             .await?;
 
         if let Some(urls) = &layer.urls {
@@ -1464,6 +1459,28 @@ impl Client {
         }
 
         Ok((response, url))
+    }
+
+    async fn send_blob_get(
+        &self,
+        image: &Reference,
+        url: &str,
+        range: Option<&str>,
+        identity_encoding: bool,
+    ) -> Result<transport::Response> {
+        self.send_pull(image, || {
+            let mut request = self
+                .request(Method::GET, url)?
+                .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST);
+            if let Some(range) = range {
+                request = request.header(RANGE, range);
+            }
+            if identity_encoding {
+                request = request.header(http::header::ACCEPT_ENCODING, "identity");
+            }
+            Ok(request)
+        })
+        .await
     }
 
     /// Begins a session to push an image to registry in a monolithical way

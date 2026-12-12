@@ -91,6 +91,8 @@ web-time = "1"
 # Tokio's `net` driver, which the background thread needs too.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", optional = true, features = ["rt", "net", "time"] }
+# Recognize HTTP messages interrupted on the native reqwest transport.
+hyper = { version = "1", default-features = false }
 
 # The default transport on `wasm32-unknown-unknown` uses the Fetch API of the
 # browser, see `transport::browser`. The condition is the one that reqwest uses
