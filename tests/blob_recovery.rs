@@ -438,3 +438,14 @@ async fn typed_timeout_is_retryable_only_when_selected() {
         );
     }
 }
+
+#[test]
+fn retry_after_accepts_dates_and_seconds_and_ignores_invalid_hints() {
+    use oci_client::client::parse_retry_after;
+    assert_eq!(parse_retry_after(" 12 "), Some(Duration::from_secs(12)));
+    assert_eq!(
+        parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(parse_retry_after("later"), None);
+}

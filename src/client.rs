@@ -48,7 +48,7 @@ use crate::Reference;
 mod blob_recovery;
 mod pull_auth;
 
-pub use blob_recovery::{BlobRecovery, BlobRetry};
+pub use blob_recovery::{parse_retry_after, BlobRecovery, BlobRetry};
 
 pub use crate::{
     DEFAULT_MAX_CONCURRENT_DOWNLOAD, DEFAULT_MAX_CONCURRENT_UPLOAD, DEFAULT_TOKEN_EXPIRATION_SECS,

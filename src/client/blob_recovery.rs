@@ -179,7 +179,12 @@ fn transient_read(error: &OciDistributionError, retry_timeouts: bool) -> bool {
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    parse_retry_after(headers.get(RETRY_AFTER)?.to_str().ok()?)
+}
+
+/// Parse a Retry-After delay or HTTP date, ignoring unusable hints.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
     let seconds = value.parse::<u32>().ok().map(u64::from).or_else(|| {
         let date = jiff::fmt::rfc2822::parse(value).ok()?.timestamp();
         let now = web_time::SystemTime::now()
