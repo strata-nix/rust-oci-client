@@ -164,3 +164,20 @@ async fn mismatched_docker_content_digest_is_a_hard_error() {
         }
     }
 }
+
+#[tokio::test]
+async fn digest_location_preserves_mirror_namespace() {
+    let (address, client) = spawn(Mode::NoLocation).await;
+    let digest = sha256_digest(MANIFEST_BODY);
+    let mut reference =
+        Reference::with_digest("original.example".into(), REPO.into(), digest.clone());
+    reference.set_mirror_registry(address.clone());
+    let pushed = client
+        .push_manifest_raw(&reference, MANIFEST_BODY, MANIFEST_CONTENT_TYPE)
+        .await
+        .unwrap();
+    assert_eq!(
+        pushed.url,
+        format!("http://{address}/v2/{REPO}/manifests/{digest}?ns=original.example")
+    );
+}

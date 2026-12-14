@@ -159,8 +159,17 @@ pub struct OciEnvelope {
 
 impl std::fmt::Display for OciEnvelope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let errors: Vec<String> = self.errors.iter().map(|e| e.to_string()).collect();
-        write!(f, "OCI API errors: [{}]", errors.join("\n"))
+        f.write_str("OCI API errors: [")?;
+        for (i, error) in self.errors.iter().enumerate() {
+            if error.message.is_empty() {
+                continue;
+            }
+            if i != 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "{error}")?;
+        }
+        f.write_str("]")
     }
 }
 

@@ -89,6 +89,7 @@ struct BearerTokenClaims {
 struct TokenCacheKey {
     registry: String,
     repository: String,
+    namespace: Option<String>,
     operation: RegistryOperation,
 }
 
@@ -97,6 +98,7 @@ impl TokenCacheKey {
         TokenCacheKey {
             registry: reference.resolve_registry().to_string(),
             repository: reference.repository().to_string(),
+            namespace: reference.namespace().map(str::to_owned),
             operation: op,
         }
     }
@@ -127,17 +129,26 @@ impl TokenCacheValue {
     // The registry is authoritative. Lifetime hints may only shorten the
     // cache lifetime, and a bad hint must not prevent the initial replay.
     pub(crate) fn grant(
-        token: RegistryToken,
+        response: &[u8],
         default_secs: usize,
-        response: &str,
         started: u64,
         challenge: BearerChallenge,
-    ) -> Self {
+    ) -> crate::errors::Result<Self> {
         #[derive(Deserialize)]
-        struct Lifetime {
-            expires_in: Option<u64>,
-            issued_at: Option<jiff::Timestamp>,
+        struct Response {
+            #[serde(flatten)]
+            token: RegistryToken,
+            expires_in: Option<serde_json::Value>,
+            issued_at: Option<serde_json::Value>,
         }
+        let response: Response = serde_json::from_slice(response).map_err(|e| {
+            OciDistributionError::RegistryTokenDecodeError(format!(
+                "invalid token at line {} column {}",
+                e.line(),
+                e.column()
+            ))
+        })?;
+        let token = response.token;
         let expiration =
             bearer_token_cache_expiration(token.token(), default_secs, started).unwrap_or(0);
         let mut value = Self {
@@ -145,20 +156,35 @@ impl TokenCacheValue {
             expiration,
             challenge: Some(challenge),
         };
-        let Ok(lifetime) = serde_json::from_str::<Lifetime>(response) else {
-            value.expiration = 0;
-            return value;
-        };
-        if lifetime.expires_in.is_some() || lifetime.issued_at.is_some() {
-            let issued = lifetime
-                .issued_at
-                .map_or(started, |t| t.as_second().max(0) as u64);
-            let ttl = lifetime.expires_in.unwrap_or(default_secs as u64);
-            value.expiration = value
-                .expiration
-                .min(issued.min(started).saturating_add(ttl));
+        if response.expires_in.is_some() || response.issued_at.is_some() {
+            let hints = response
+                .expires_in
+                .map(serde_json::from_value::<u64>)
+                .transpose()
+                .and_then(|ttl| {
+                    Ok((
+                        ttl.unwrap_or(default_secs as u64),
+                        response
+                            .issued_at
+                            .map(serde_json::from_value::<jiff::Timestamp>)
+                            .transpose()?,
+                    ))
+                });
+            value.expiration = match hints {
+                Ok((ttl, time)) => {
+                    let issued = time.map_or(started, |t| t.as_second().max(0) as u64);
+                    value
+                        .expiration
+                        .min(issued.min(started).saturating_add(ttl))
+                }
+                Err(_) => 0,
+            };
         }
-        value
+        Ok(value)
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        now_epoch_secs() < self.expiration
     }
 }
 
@@ -166,6 +192,8 @@ pub(crate) type GrantFlight = OnceCell<Result<Arc<TokenCacheValue>, Arc<OciDistr
 
 #[derive(Default)]
 struct Slot {
+    // A public ping can suppress discovery, never a resource challenge.
+    discovery: Arc<tokio::sync::Mutex<Option<u64>>>,
     cached: Option<Arc<TokenCacheValue>>,
     // Only active requests own a flight. Cancellation or refusal never
     // leaves a failed future or a credential in the cache.
@@ -174,9 +202,7 @@ struct Slot {
 
 impl Slot {
     fn current(&self) -> Option<&Arc<TokenCacheValue>> {
-        self.cached
-            .as_ref()
-            .filter(|v| now_epoch_secs() < v.expiration)
+        self.cached.as_ref().filter(|v| v.live())
     }
 }
 
@@ -194,6 +220,20 @@ impl TokenCache {
             tokens: Arc::new(RwLock::new(BTreeMap::new())),
             default_expiration_secs,
         }
+    }
+
+    pub(crate) async fn discovery(
+        &self,
+        image: &Reference,
+        op: RegistryOperation,
+    ) -> Arc<tokio::sync::Mutex<Option<u64>>> {
+        self.tokens
+            .write()
+            .await
+            .entry(TokenCacheKey::new(image, op))
+            .or_default()
+            .discovery
+            .clone()
     }
 
     /// Insert a token corresponding to reference and operation keys
@@ -247,6 +287,7 @@ impl TokenCache {
             .cloned()
     }
 
+    #[cfg(test)]
     pub(crate) async fn get(
         &self,
         reference: &Reference,

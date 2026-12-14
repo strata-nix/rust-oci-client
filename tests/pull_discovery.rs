@@ -806,3 +806,226 @@ async fn oversized_token_document_stops_before_publication() {
         Err(Error::TransportError(_))
     ));
 }
+
+#[tokio::test]
+async fn public_discovery_is_shared_across_uploads_and_later_challenges_still_apply() {
+    let client = registry(|step, req| {
+        let response = |status| {
+            Response::builder()
+                .status(status)
+                .header("Location", "/v2/cache/blobs/uploads/1")
+                .body(Body::empty())
+                .unwrap()
+        };
+        match step {
+            0 => {
+                assert_eq!(req.uri().path(), "/v2/");
+                response(200)
+            }
+            1 | 3 => {
+                assert_eq!(req.method(), Method::POST);
+                response(202)
+            }
+            2 | 4 => {
+                assert_eq!(req.method(), Method::PUT);
+                response(201)
+            }
+            5 => {
+                assert_eq!(req.uri(), MANIFEST);
+                challenge(MANIFEST, r#"Basic realm="fixture""#)
+            }
+            6 => {
+                assert_eq!(req.headers()[AUTHORIZATION], BASIC);
+                response(201)
+            }
+            _ => panic!("extra request"),
+        }
+    });
+    client
+        .store_auth_if_needed(image().resolve_registry(), &credentials())
+        .await;
+    for _ in 0..2 {
+        client.push_blob(&image(), Vec::new(), BLOB).await.unwrap();
+    }
+    client
+        .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn availability_compares_declared_representation_when_present() {
+    for (status, length, digest, ok) in [
+        (200, 3, BLOB, true),
+        (200, 4, BLOB, false),
+        (200, 3, "sha256:other", false),
+        (204, 3, BLOB, false),
+        (206, 3, BLOB, false),
+    ] {
+        let client = registry(move |_, req| {
+            assert_eq!(req.method(), Method::HEAD);
+            Response::builder()
+                .status(status)
+                .header("Content-Length", length)
+                .header("Docker-Content-Digest", digest)
+                .body(Body::empty())
+                .unwrap()
+        });
+        assert_eq!(
+            client
+                .blob_exists_with_size(&image(), BLOB, Some(3))
+                .await
+                .is_ok(),
+            ok
+        );
+    }
+    let client = registry(|_, _| Response::new(Body::empty()));
+    assert!(client
+        .blob_exists_with_size(&image(), BLOB, Some(3))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn resource_challenges_apply_to_listing_digest_and_referrers() {
+    for kind in 0..3 {
+        let client = registry(move |step, req| {
+            if kind == 0 && step == 0 {
+                assert_eq!(req.uri().path(), "/v2/");
+                return Response::new(Body::empty());
+            }
+            assert_ne!(req.uri().path(), "/v2/");
+            if step == usize::from(kind == 0) {
+                return challenge(&req.uri().to_string(), r#"Basic realm="fixture""#);
+            }
+            assert_eq!(req.headers()[AUTHORIZATION], BASIC);
+            match kind {
+                0 => {
+                    assert!(req.uri().query().unwrap().contains("last=a"));
+                    Response::new(Body::from(r#"{"name":"cache","tags":["b"]}"#))
+                }
+                1 => Response::builder()
+                    .header("Docker-Content-Digest", BLOB)
+                    .body(Body::empty())
+                    .unwrap(),
+                _ => Response::new(Body::from(r#"{"schemaVersion":2,"manifests":[]}"#)),
+            }
+        });
+        match kind {
+            0 => assert_eq!(
+                client
+                    .list_tags(&image(), &credentials(), Some(1), Some("a"))
+                    .await
+                    .unwrap()
+                    .tags,
+                vec!["b"]
+            ),
+            1 => assert_eq!(
+                client
+                    .fetch_manifest_digest(&image(), &credentials())
+                    .await
+                    .unwrap(),
+                BLOB
+            ),
+            _ => {
+                client
+                    .store_auth_if_needed(image().resolve_registry(), &credentials())
+                    .await;
+                assert!(client
+                    .pull_referrers(&image().clone_with_digest(BLOB.into()), None)
+                    .await
+                    .unwrap()
+                    .manifests
+                    .is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fallback_classifies_large_registry_errors_by_code() {
+    for code in ["MANIFEST_UNKNOWN", "DENIED"] {
+        let client = registry(move |step, _| {
+            let body = if step == 0 {
+                Body::empty()
+            } else {
+                Body::from(
+                    serde_json::json!({"errors":[{"code":code,"message":"x".repeat(9000)}]})
+                        .to_string(),
+                )
+            };
+            Response::builder().status(404).body(body).unwrap()
+        });
+        let result = client
+            .pull_referrers(&image().clone_with_digest(BLOB.into()), None)
+            .await;
+        if code == "DENIED" {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::RegistryError { code: 404, .. }));
+            assert!(error.to_string().len() < 8192);
+        } else {
+            assert!(result.unwrap().manifests.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn parallel_publications_share_discovery_and_only_live_grants() {
+    for lifetime in [None, Some(60), Some(0)] {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let grants = Arc::new(AtomicUsize::new(0));
+        let (p, g) = (pings.clone(), grants.clone());
+        let client = Client::new_with_transport(
+            Default::default(),
+            service_fn(move |req: transport::Request| {
+                let (p, g) = (p.clone(), g.clone());
+                async move {
+                    let reply = match req.uri().path() {
+                        "/v2/" => {
+                            p.fetch_add(1, Ordering::Relaxed);
+                            tokio::task::yield_now().await;
+                            if lifetime.is_some() {
+                                challenge(&req.uri().to_string(), BEARER)
+                            } else {
+                                Response::new(Body::empty())
+                            }
+                        }
+                        "/token" => {
+                            g.fetch_add(1, Ordering::Relaxed);
+                            Response::new(Body::from(
+                                serde_json::json!({"access_token":"publish","expires_in":lifetime})
+                                    .to_string(),
+                            ))
+                        }
+                        _ => {
+                            assert_eq!(req.method(), Method::PUT);
+                            assert_eq!(
+                                req.headers().contains_key(AUTHORIZATION),
+                                lifetime.is_some()
+                            );
+                            Response::builder()
+                                .status(201)
+                                .header("Location", MANIFEST)
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                    };
+                    Ok::<_, Infallible>(reply)
+                }
+            }),
+        );
+        let reference = image();
+        client
+            .store_auth_if_needed(reference.resolve_registry(), &credentials())
+            .await;
+        let push =
+            || client.push_manifest_raw(&reference, "{}", "application/json".parse().unwrap());
+        tokio::try_join!(push(), push()).unwrap();
+        let expected = if lifetime == Some(0) { 2 } else { 1 };
+        assert_eq!(pings.load(Ordering::Relaxed), expected);
+        assert_eq!(
+            grants.load(Ordering::Relaxed),
+            if lifetime.is_some() { expected } else { 0 }
+        );
+    }
+}

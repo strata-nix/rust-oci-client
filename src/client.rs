@@ -262,15 +262,39 @@ impl Client {
         let Some(auth) = self.auth_store.read().await.get(registry).cloned() else {
             return Ok(None);
         };
-        match self.tokens.get(reference, op).await {
-            Some(token) => Ok(Some(token)),
+        Ok(self
+            .discover(reference, &auth, op)
+            .await?
+            .map(|v| v.token.clone()))
+    }
+
+    async fn discover(
+        &self,
+        image: &Reference,
+        auth: &RegistryAuth,
+        op: RegistryOperation,
+    ) -> Result<Option<Arc<TokenCacheValue>>> {
+        if let Some(value) = self.tokens.snapshot(image, op).await {
+            return Ok(Some(value));
+        }
+        // Serialize only discovery for this client's immutable binding and
+        // repository. A non-cacheable grant belongs to its initiator alone.
+        let discovery = self.tokens.discovery(image, op).await;
+        let mut public_until = discovery.lock().await;
+        if public_until.is_some_and(|end| now_epoch_secs() < end) {
+            return Ok(None);
+        }
+        if let Some(value) = self.tokens.snapshot(image, op).await {
+            return Ok(Some(value));
+        }
+        match self._auth(image, auth, op).await? {
+            Some(value) => Ok(Some(self.tokens.store(image, op, value).await)),
             None => {
-                let Some(token) = self._auth(reference, &auth, op).await? else {
-                    return Ok(None);
-                };
-                let credential = token.token.clone();
-                self.tokens.store(reference, op, token).await;
-                Ok(Some(credential))
+                *public_until = Some(
+                    now_epoch_secs()
+                        .saturating_add(self.tokens.default_expiration_secs.min(300) as u64),
+                );
+                Ok(None)
             }
         }
     }
@@ -281,7 +305,7 @@ impl Client {
         image: &Reference,
         request: impl Fn() -> Result<RequestBuilderWrapper<'a>>,
     ) -> Result<transport::Response> {
-        self.send_replayable(image, RegistryOperation::Pull, request)
+        self.send_replayable(image, RegistryOperation::Pull, false, request)
             .await
             .map(|(response, _)| response)
     }
@@ -292,6 +316,7 @@ impl Client {
         &'a self,
         image: &Reference,
         op: RegistryOperation,
+        discover_first: bool,
         request: impl Fn() -> Result<RequestBuilderWrapper<'a>>,
     ) -> Result<(transport::Response, Option<BearerChallenge>)> {
         let first = request()?;
@@ -315,15 +340,13 @@ impl Client {
         if matches!(auth, RegistryAuth::Bearer(_)) {
             return Ok((first.apply_credentials(&auth)?.send().await?, None));
         }
-        // Keep push discovery (including a typed refusal) for registries
+        // Keep discovery for uploads and listings, including typed refusals, for registries
         // that challenge only the ping. A public ping grants nothing.
-        let mut cached = self.tokens.snapshot(image, op).await;
-        if op == RegistryOperation::Push && cached.is_none() {
-            if let Some(value) = self._auth(image, &auth, op).await? {
-                // Cache eligibility only governs subsequent requests.
-                cached = Some(self.tokens.store(image, op, value).await);
-            }
-        }
+        let cached = if discover_first {
+            self.discover(image, &auth, op).await?
+        } else {
+            self.tokens.snapshot(image, op).await
+        };
         let first = match &cached {
             Some(value) => first.apply_token(value.token.clone())?,
             None => first,
@@ -355,9 +378,11 @@ impl Client {
                     .tokens
                     .grant_flight(image, op, cached.as_ref(), &challenge)
                     .await;
+                let mut initiator = false;
                 let grant = flight
                     .get_or_init(|| async {
-                        self.exchange_bearer(image, &auth, op, challenge)
+                        initiator = true;
+                        self.exchange_bearer(image, &auth, op, challenge.clone())
                             .await
                             .map(Arc::new)
                             .map_err(Arc::new)
@@ -365,6 +390,11 @@ impl Client {
                     .await
                     .as_ref()
                     .map_err(pull_auth::exchange_error)?;
+                if !initiator && !grant.live() {
+                    let fresh = self.exchange_bearer(image, &auth, op, challenge).await?;
+                    let result = retry.apply_token(fresh.token)?.send().await?;
+                    return Ok((result, fresh.challenge));
+                }
                 let result = retry.apply_token(grant.token.clone())?.send().await?;
                 if result.status().is_success() {
                     self.tokens.accept_grant(image, op, &flight, grant).await;
@@ -386,22 +416,35 @@ impl Client {
         n: Option<usize>,
         last: Option<&str>,
     ) -> Result<TagResponse> {
-        let op = RegistryOperation::Pull;
         let url = self.config.to_list_tags_url(image);
+        self.list_page(image, auth, &url, n, last).await
+    }
 
+    async fn list_page<T: serde::de::DeserializeOwned>(
+        &self,
+        image: &Reference,
+        auth: &RegistryAuth,
+        url: &str,
+        n: Option<usize>,
+        last: Option<&str>,
+    ) -> Result<T> {
         self.store_auth_if_needed(image.resolve_registry(), auth)
             .await;
 
-        let mut request = self.request(Method::GET, &url)?;
-        if let Some(num) = n {
-            request = request.query("n", num);
-        }
-        if let Some(last) = last {
-            request = request.query("last", last);
-        }
-        let res = request.apply_auth(image, op).await?.send().await?;
+        let (res, _) = self
+            .send_replayable(image, RegistryOperation::Pull, true, || {
+                let mut request = self.request(Method::GET, url)?;
+                if let Some(num) = n {
+                    request = request.query("n", num);
+                }
+                if let Some(last) = last {
+                    request = request.query("last", last);
+                }
+                Ok(request)
+            })
+            .await?;
         let status = res.status();
-        let effective_url = response_url(&res, &url);
+        let effective_url = response_url(&res, url);
         let body = transport::collect_metadata(res.into_body()).await?;
 
         validate_registry_response(status, &body, &effective_url)?;
@@ -460,13 +503,47 @@ impl Client {
 
     /// Checks if a blob exists in the remote registry
     pub async fn blob_exists(&self, image: &Reference, digest: &str) -> Result<bool> {
+        self.blob_exists_with_size(image, digest, None).await
+    }
+
+    /// Check availability and reject representation headers that contradict the descriptor.
+    pub async fn blob_exists_with_size(
+        &self,
+        image: &Reference,
+        digest: &str,
+        size: Option<u64>,
+    ) -> Result<bool> {
         let url = self.config.to_v2_blob_url(image, digest);
         let res = self
             .send_pull(image, || self.request(Method::HEAD, &url))
             .await?;
 
         match res.status() {
-            status if status.is_success() => Ok(true),
+            StatusCode::OK if !res.headers().contains_key(CONTENT_RANGE) => {
+                for header in res.headers().get_all(crate::digest::DOCKER_DIGEST_HEADER) {
+                    let actual = header.to_str()?;
+                    if !actual.is_empty()
+                        && actual != digest
+                        && Digest::new(actual)?.algorithm == Digest::new(digest)?.algorithm
+                    {
+                        return Err(DigestError::VerificationError {
+                            expected: digest.into(),
+                            actual: actual.into(),
+                        }
+                        .into());
+                    }
+                }
+                if let Some(size) = size {
+                    for header in res.headers().get_all(CONTENT_LENGTH) {
+                        if header.to_str()?.parse::<u64>().ok() != Some(size) {
+                            return Err(OciDistributionError::SpecViolationError(
+                                "blob HEAD length differs from descriptor".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(true)
+            }
             StatusCode::NOT_FOUND => Ok(false),
             status => {
                 let effective_url = response_url(&res, &url);
@@ -805,6 +882,12 @@ impl Client {
         let requested = request.url.clone();
         let res = request.send().await?;
         if !res.headers().contains_key(WWW_AUTHENTICATE) {
+            if res.status() != StatusCode::OK {
+                return Err(OciDistributionError::AuthenticationFailure {
+                    status: res.status().as_u16(),
+                    reason: "registry discovery failed".into(),
+                });
+            }
             return Ok(None);
         }
         let challenge = match pull_auth::challenge(&requested, &res).await? {
@@ -816,7 +899,10 @@ impl Client {
                         self.tokens.default_expiration_secs,
                     )));
                 }
-                return Ok(None);
+                return Err(OciDistributionError::AuthenticationFailure {
+                    status: res.status().as_u16(),
+                    reason: "registry requires Basic credentials".into(),
+                });
             }
             None => {
                 return Err(OciDistributionError::AuthenticationFailure {
@@ -861,25 +947,12 @@ impl Client {
         match auth_res.status() {
             StatusCode::OK => {
                 let bytes = transport::collect_limited(auth_res.into_body(), TOKEN_BYTES).await?;
-                let text = std::str::from_utf8(&bytes).map_err(|_| {
-                    OciDistributionError::RegistryTokenDecodeError("invalid UTF-8".into())
-                })?;
-                debug!("Received response from auth request");
-                let token: RegistryToken = serde_json::from_str(text).map_err(|e| {
-                    OciDistributionError::RegistryTokenDecodeError(format!(
-                        "invalid token at line {} column {}",
-                        e.line(),
-                        e.column()
-                    ))
-                })?;
-                debug!("Successfully authorized for image '{:?}'", image);
-                Ok(TokenCacheValue::grant(
-                    token,
+                TokenCacheValue::grant(
+                    &bytes,
                     self.tokens.default_expiration_secs,
-                    text,
                     started,
                     challenge,
-                ))
+                )
             }
             status => {
                 let reason = response_diagnostic(auth_res).await;
@@ -911,19 +984,20 @@ impl Client {
         let url = self.config.to_v2_manifest_url(image);
         debug!("HEAD image manifest from {}", url);
         let res = self
-            .request(Method::HEAD, &url)?
-            .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)
-            .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .send()
+            .send_pull(image, || {
+                Ok(self
+                    .request(Method::HEAD, &url)?
+                    .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST))
+            })
             .await?;
 
-        if let Some(digest) = digest_header_value(res.headers().clone())? {
+        if res.status() != StatusCode::OK {
             let status = res.status();
             let effective_url = response_url(&res, &url);
             let body = transport::collect_metadata(res.into_body()).await?;
-            validate_registry_response(status, &body, &effective_url)?;
-
+            return Err(registry_error(status, &body, &effective_url));
+        }
+        if let Some(digest) = digest_header_value(res.headers().clone())? {
             // If the reference has a digest and the digest header has a matching algorithm, compare
             // them and return an error if they don't match.
             if let Some(img_digest) = image.digest() {
@@ -944,11 +1018,11 @@ impl Client {
         } else {
             debug!("GET image manifest from {}", url);
             let res = self
-                .request(Method::GET, &url)?
-                .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)
-                .apply_auth(image, RegistryOperation::Pull)
-                .await?
-                .send()
+                .send_pull(image, || {
+                    Ok(self
+                        .request(Method::GET, &url)?
+                        .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST))
+                })
                 .await?;
             let status = res.status();
             trace!(headers = ?res.headers(), "Got Headers");
@@ -1042,7 +1116,8 @@ impl Client {
         self.store_auth_if_needed(image.resolve_registry(), auth)
             .await;
 
-        self._pull_manifest_raw(image, accepted_media_types).await
+        self.pull_manifest_raw_with_stored_auth(image, accepted_media_types)
+            .await
     }
 
     /// Pull a manifest from the remote OCI Distribution service.
@@ -1136,7 +1211,7 @@ impl Client {
     ///
     /// If the connection has already gone through authentication, this will
     /// use the bearer token. Otherwise, this will attempt an anonymous pull.
-    async fn _pull_manifest_raw(
+    pub async fn pull_manifest_raw_with_stored_auth(
         &self,
         image: &Reference,
         accepted_media_types: &[&str],
@@ -1170,7 +1245,7 @@ impl Client {
     /// use the bearer token. Otherwise, this will attempt an anonymous pull.
     async fn _pull_manifest(&self, image: &Reference) -> Result<(OciManifest, String)> {
         let (body, digest) = self
-            ._pull_manifest_raw(image, MIME_TYPES_DISTRIBUTION_MANIFEST)
+            .pull_manifest_raw_with_stored_auth(image, MIME_TYPES_DISTRIBUTION_MANIFEST)
             .await?;
 
         self.validate_image_manifest(&body).await?;
@@ -1542,7 +1617,7 @@ impl Client {
     ) -> Result<(String, Option<BearerChallenge>)> {
         let url = &self.config.to_v2_blob_upload_url(image);
         let (res, challenge) = self
-            .send_replayable(image, RegistryOperation::Push, || {
+            .send_replayable(image, RegistryOperation::Push, true, || {
                 Ok(self.request(Method::POST, url)?.header(CONTENT_LENGTH, 0))
             })
             .await?;
@@ -1853,7 +1928,7 @@ impl Client {
         let manifest_hash = sha256_digest(&body);
 
         let (res, _) = self
-            .send_replayable(image, RegistryOperation::Push, || {
+            .send_replayable(image, RegistryOperation::Push, true, || {
                 Ok(self
                     .request(Method::PUT, &url)?
                     .header(CONTENT_TYPE, content_type.clone())
@@ -1892,10 +1967,9 @@ impl Client {
             // oci-distribution users interact with these registries.
             warn!("Registry is not respecting the OCI Distribution Specification: it didn't return the Location of the uploaded Manifest inside of the response headers. Working around this issue...");
 
-            let url_base = url
-                .strip_suffix(image.tag().unwrap_or("latest"))
-                .expect("The manifest URL always ends with the image tag suffix");
-            let url_by_digest = format!("{url_base}{manifest_hash}");
+            let url_by_digest = self
+                .config
+                .to_v2_manifest_url(&image.clone_with_digest(manifest_hash.clone()));
 
             return Ok(ManifestPushResponse {
                 url: url_by_digest,
@@ -1937,8 +2011,7 @@ impl Client {
     /// since the tag schema stores a single unfiltered index with no query-parameter
     /// support.
     ///
-    /// If both the native API and the tag schema fail, an empty `OciImageIndex` is
-    /// returned, as per the spec recommendation.
+    /// An absent fallback tag yields an empty index. Other request failures propagate.
     ///
     /// [oci-referrers]: https://github.com/opencontainers/distribution-spec/blob/main/spec.md#listing-referrers
     /// [oci-tag-schema]: https://github.com/opencontainers/distribution-spec/blob/main/spec.md#referrers-tag-schema
@@ -1951,11 +2024,11 @@ impl Client {
         debug!("Pulling referrers from {}", url);
 
         let res = self
-            .request(Method::GET, &url)?
-            .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)
-            .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .send()
+            .send_pull(image, || {
+                Ok(self
+                    .request(Method::GET, &url)?
+                    .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST))
+            })
             .await?;
         let status = res.status();
         let effective_url = response_url(&res, &url);
@@ -2022,12 +2095,15 @@ impl Client {
             .ok_or_else(|| OciDistributionError::DigestRequired(image.whole()))?;
 
         let fallback_tag = digest.replace(':', "-");
-        let fallback_ref = Reference::with_tag(
-            image.resolve_registry().to_string(),
+        let mut fallback_ref = Reference::with_tag(
+            image.registry().to_string(),
             image.repository().to_string(),
             fallback_tag.clone(),
         );
 
+        if image.namespace().is_some() {
+            fallback_ref.set_mirror_registry(image.resolve_registry().into());
+        }
         debug!(
             tag = %fallback_tag,
             "Pulling referrers via tag schema"
@@ -2037,13 +2113,28 @@ impl Client {
             Ok((manifest, _digest)) => manifest,
             Err(e) => match &e {
                 OciDistributionError::ImageManifestNotFoundError(_)
-                | OciDistributionError::RegistryError { .. }
                 | OciDistributionError::ServerError { code: 404, .. } => {
                     debug!(
                         error = ?e,
                         "Referrers tag schema not found; assuming no referrers"
                     );
                     return Ok(empty_image_index());
+                }
+                OciDistributionError::RegistryError {
+                    code: 404,
+                    envelope,
+                    ..
+                } if !envelope.errors.is_empty()
+                    && envelope.errors.iter().all(|e| {
+                        matches!(
+                            e.code,
+                            OciErrorCode::ManifestUnknown
+                                | OciErrorCode::NameUnknown
+                                | OciErrorCode::NotFound
+                        )
+                    }) =>
+                {
+                    return Ok(empty_image_index())
                 }
                 _ => return Err(e),
             },
@@ -2086,27 +2177,8 @@ impl Client {
         n: Option<usize>,
         last: Option<&str>,
     ) -> Result<CatalogResponse> {
-        let op = RegistryOperation::Pull;
         let url = self.config.to_catalog_url(image);
-
-        self.store_auth_if_needed(image.resolve_registry(), auth)
-            .await;
-
-        let mut request = self.request(Method::GET, &url)?;
-        if let Some(num) = n {
-            request = request.query("n", num);
-        }
-        if let Some(last) = last {
-            request = request.query("last", last);
-        }
-        let res = request.apply_auth(image, op).await?.send().await?;
-        let status = res.status();
-        let effective_url = response_url(&res, &url);
-        let body = transport::collect_metadata(res.into_body()).await?;
-
-        validate_registry_response(status, &body, &effective_url)?;
-
-        Ok(serde_json::from_str(std::str::from_utf8(&body)?)?)
+        self.list_page(image, auth, &url, n, last).await
     }
 
     /// Returns the `Location` header of a response that has the expected status.
@@ -2176,16 +2248,26 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
         s if s.is_client_error() => {
             match serde_json::from_slice::<OciEnvelope>(body) {
                 // According to the OCI spec, we should see an error in the message body.
-                Ok(envelope) => OciDistributionError::RegistryError {
-                    code: s.as_u16(),
-                    envelope,
-                    url: url.to_string(),
-                },
+                Ok(mut envelope) => {
+                    // Keep every typed code for absence and retry classification. Drop
+                    // oversized free-form data rather than retaining the metadata buffer.
+                    if body.len() > DIAGNOSTIC_BYTES {
+                        for error in &mut envelope.errors {
+                            error.message = String::new();
+                            error.detail = serde_json::Value::Null;
+                        }
+                    }
+                    OciDistributionError::RegistryError {
+                        code: s.as_u16(),
+                        envelope,
+                        url: url.to_string(),
+                    }
+                }
                 // Fall back to a plain server error if the body isn't a valid `OciEnvelope`
                 Err(_) => OciDistributionError::ServerError {
                     code: s.as_u16(),
                     url: url.to_string(),
-                    message: String::from_utf8_lossy(body).to_string(),
+                    message: diagnostic(body),
                 },
             }
         }
@@ -2194,7 +2276,7 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
         s => OciDistributionError::ServerError {
             code: s.as_u16(),
             url: url.to_string(),
-            message: String::from_utf8_lossy(body).to_string(),
+            message: diagnostic(body),
         },
     }
 }
@@ -2215,9 +2297,19 @@ pub(crate) fn validate_registry_response(status: StatusCode, body: &[u8], url: &
 const TOKEN_BYTES: usize = 1024 * 1024;
 const DIAGNOSTIC_BYTES: usize = 8 * 1024;
 
+fn diagnostic(body: &[u8]) -> String {
+    if body.len() <= DIAGNOSTIC_BYTES {
+        let text = String::from_utf8_lossy(body);
+        if text.len() <= DIAGNOSTIC_BYTES {
+            return text.into_owned();
+        }
+    }
+    "response body too large".into()
+}
+
 async fn response_diagnostic(response: transport::Response) -> String {
     match transport::collect_limited(response.into_body(), DIAGNOSTIC_BYTES).await {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(bytes) => diagnostic(&bytes),
         Err(_) => "response body unavailable or too large".into(),
     }
 }
@@ -2454,8 +2546,10 @@ impl<'a> RequestBuilderWrapper<'a> {
             return Ok(self);
         }
         let op = RegistryOperation::Push;
-        if let Some(token) = self.client.tokens.get(image, op).await {
-            return self.apply_token(token);
+        if let Some(grant) = self.client.tokens.snapshot(image, op).await {
+            if grant.challenge.as_ref() == Some(challenge) {
+                return self.apply_token(grant.token.clone());
+            }
         }
         let auth = self
             .client
