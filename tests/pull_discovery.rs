@@ -707,32 +707,53 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
                         .body(Body::empty())
                         .unwrap()
                 };
-                let response = match step.fetch_add(1, Ordering::Relaxed) {
-                    0 => Response::new(Body::empty()),
-                    1 => challenge(&req.uri().to_string(), BEARER),
-                    n @ (2 | 4 | 6) => {
+                let n = step.fetch_add(1, Ordering::Relaxed);
+                let per_upload = if monolithic { 5 } else { 7 };
+                let phase = if n == 0 { 0 } else { 1 + (n - 1) % per_upload };
+                let response = match phase {
+                    0 => {
+                        assert_eq!(req.uri().path(), "/v2/");
+                        Response::new(Body::empty())
+                    }
+                    1 => {
+                        assert_eq!(req.method(), Method::POST);
+                        assert!(!req.headers().contains_key(AUTHORIZATION));
+                        challenge(&req.uri().to_string(), BEARER)
+                    }
+                    2 | 4 | 6 => {
                         assert_eq!(req.uri().path(), "/token");
                         Response::new(Body::from(format!(
                             r#"{{"token":"fixture-{n}","expires_in":0}}"#
                         )))
                     }
                     3 => {
-                        assert_eq!(req.headers()[AUTHORIZATION], "Bearer fixture-2");
+                        assert_eq!(
+                            req.headers()[AUTHORIZATION],
+                            format!("Bearer fixture-{}", n - 1)
+                        );
                         assert_eq!(req.method(), Method::POST);
                         reply(202)
                     }
                     5 if !monolithic => {
-                        assert_eq!(req.headers()[AUTHORIZATION], "Bearer fixture-4");
+                        assert_eq!(
+                            req.headers()[AUTHORIZATION],
+                            format!("Bearer fixture-{}", n - 1)
+                        );
                         assert_eq!(req.method(), Method::PATCH);
                         reply(202)
                     }
-                    n @ (5 | 7) => {
+                    5 | 7 => {
                         assert_eq!(
                             req.headers()[AUTHORIZATION],
                             format!("Bearer fixture-{}", n - 1)
                         );
                         assert_eq!(req.method(), Method::PUT);
-                        reply(201)
+                        Response::builder()
+                            .status(201)
+                            .header("Location", "/v2/cache/blobs/1")
+                            .header("Docker-Content-Digest", BLOB)
+                            .body(Body::empty())
+                            .unwrap()
                     }
                     _ => panic!("unexpected operation"),
                 };
@@ -742,14 +763,16 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
         client
             .store_auth_if_needed(image().resolve_registry(), &credentials())
             .await;
-        let body = futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"blob content"))]);
-        client
-            .push_blob_stream(&image(), body, BLOB, Some(12))
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            let body = futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"blob content"))]);
+            client
+                .push_blob_stream(&image(), body, BLOB, Some(12))
+                .await
+                .unwrap();
+        }
         assert_eq!(
             count.load(Ordering::Relaxed),
-            if monolithic { 6 } else { 8 }
+            if monolithic { 11 } else { 15 }
         );
     }
 }
@@ -1028,4 +1051,63 @@ async fn parallel_publications_share_discovery_and_only_live_grants() {
             if lifetime.is_some() { expected } else { 0 }
         );
     }
+}
+
+#[tokio::test]
+async fn digest_uses_verified_get_when_head_is_unsupported() {
+    for status in [405, 501] {
+        let client = registry(move |step, req| match step {
+            0 => {
+                assert_eq!(req.method(), Method::HEAD);
+                Response::builder()
+                    .status(status)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            1 => {
+                assert_eq!(req.method(), Method::GET);
+                Response::new(Body::from("blob content"))
+            }
+            _ => panic!("unexpected request"),
+        });
+        assert_eq!(
+            client.fetch_manifest_digest(&image(), &ANON).await.unwrap(),
+            BLOB
+        );
+    }
+}
+
+#[tokio::test]
+async fn mirror_referrers_keep_namespace_with_filter() {
+    let client = registry(|_, req| {
+        let url = url::Url::parse(&req.uri().to_string()).unwrap();
+        assert_eq!(url.host_str(), Some("mirror.example"));
+        let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["ns"], "registry.example");
+        assert_eq!(query["artifactType"], "application/spdx+json");
+        Response::new(Body::from(r#"{"schemaVersion":2,"manifests":[]}"#))
+    });
+    let mut reference = image().clone_with_digest(BLOB.into());
+    reference.set_mirror_registry("mirror.example".into());
+    client
+        .pull_referrers(&reference, Some("application/spdx+json"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn transient_read_keeps_status_when_diagnostics_exceed_budget() {
+    let client = registry(|_, _| {
+        Response::builder()
+            .status(503)
+            .header("Retry-After", "1")
+            .body(Body::from("maintenance".repeat(1024)))
+            .unwrap()
+    });
+    let error = client
+        .pull_manifest_raw(&image(), &ANON, &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::ServerError { code: 503, .. }));
+    assert!(error.to_string().len() < 8192);
 }

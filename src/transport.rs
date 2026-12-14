@@ -305,7 +305,7 @@ pub(crate) async fn collect(body: Body) -> Result<Bytes, OciDistributionError> {
     Ok(body.collect().await.map_err(into_oci_error)?.to_bytes())
 }
 
-/// Maximum buffered response size for manifest and blob-error metadata.
+/// Maximum buffered response size for successful registry metadata.
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// Reads bounded registry metadata without buffering successful blob transfers.

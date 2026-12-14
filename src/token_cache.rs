@@ -260,17 +260,9 @@ impl TokenCache {
         let value = Arc::new(value);
         let mut tokens = self.tokens.write().await;
         let key = TokenCacheKey::new(reference, op);
-        if now_epoch_secs() < value.expiration {
-            tokens.insert(
-                key,
-                Slot {
-                    cached: Some(value.clone()),
-                    ..Default::default()
-                },
-            );
-        } else {
-            tokens.remove(&key);
-        }
+        // Grant lifetime is independent of public discovery and the
+        // in-progress exchanges coordinated by this slot.
+        tokens.entry(key).or_default().cached = value.live().then(|| value.clone());
         value
     }
 

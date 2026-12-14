@@ -8,7 +8,7 @@ use http::{
 use http_body_util::BodyExt;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use super::{registry_error, response_url, Client};
+use super::{response_error, Client};
 use crate::{
     digest::{digest_header_value, Digest, DigestError, Digester},
     errors::{OciDistributionError, Result},
@@ -99,7 +99,6 @@ impl Client {
                 }
                 Ok(response) => {
                     let status = response.status();
-                    let effective_url = response_url(&response, url.as_str());
                     if transient_status(status)
                         && can_retry(attempt, attempts, &blob, recovery, range_requested)
                     {
@@ -111,8 +110,14 @@ impl Client {
                     }
                     // A broken terminal error body must not enter the retry loop
                     // or turn a transport failure into a clean missing-object result.
-                    let body = transport::collect_metadata(response.into_body()).await?;
-                    return Err(registry_error(status, &body, &effective_url));
+                    if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                        let effective = super::response_url(&response, url.as_str());
+                        let body =
+                            transport::collect_limited(response.into_body(), super::ABSENCE_BYTES)
+                                .await?;
+                        return Err(super::registry_error(status, &body, &effective));
+                    }
+                    return Err(response_error(response, url.as_str()).await);
                 }
                 Err(error) => error,
             };

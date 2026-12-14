@@ -23,7 +23,7 @@ use sha2::Digest as _;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::RwLock;
 use tower::{Service, ServiceExt};
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 use url::Url;
 
 pub use crate::blob::*;
@@ -443,12 +443,7 @@ impl Client {
                 Ok(request)
             })
             .await?;
-        let status = res.status();
-        let effective_url = response_url(&res, url);
-        let body = transport::collect_metadata(res.into_body()).await?;
-
-        validate_registry_response(status, &body, &effective_url)?;
-
+        let body = metadata(res, url).await?;
         Ok(serde_json::from_str(std::str::from_utf8(&body)?)?)
     }
 
@@ -520,19 +515,7 @@ impl Client {
 
         match res.status() {
             StatusCode::OK if !res.headers().contains_key(CONTENT_RANGE) => {
-                for header in res.headers().get_all(crate::digest::DOCKER_DIGEST_HEADER) {
-                    let actual = header.to_str()?;
-                    if !actual.is_empty()
-                        && actual != digest
-                        && Digest::new(actual)?.algorithm == Digest::new(digest)?.algorithm
-                    {
-                        return Err(DigestError::VerificationError {
-                            expected: digest.into(),
-                            actual: actual.into(),
-                        }
-                        .into());
-                    }
-                }
+                check_blob_digest(res.headers(), digest)?;
                 if let Some(size) = size {
                     for header in res.headers().get_all(CONTENT_LENGTH) {
                         if header.to_str()?.parse::<u64>().ok() != Some(size) {
@@ -545,11 +528,7 @@ impl Client {
                 Ok(true)
             }
             StatusCode::NOT_FOUND => Ok(false),
-            status => {
-                let effective_url = response_url(&res, &url);
-                let body = transport::collect_metadata(res.into_body()).await?;
-                Err(registry_error(status, &body, &effective_url))
-            }
+            _ => Err(response_error(res, &url).await),
         }
     }
 
@@ -991,13 +970,12 @@ impl Client {
             })
             .await?;
 
-        if res.status() != StatusCode::OK {
-            let status = res.status();
-            let effective_url = response_url(&res, &url);
-            let body = transport::collect_metadata(res.into_body()).await?;
-            return Err(registry_error(status, &body, &effective_url));
-        }
-        if let Some(digest) = digest_header_value(res.headers().clone())? {
+        let digest = match res.status() {
+            StatusCode::OK => digest_header_value(res.headers().clone())?,
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => None,
+            _ => return Err(response_error(res, &url).await),
+        };
+        if let Some(digest) = digest {
             // If the reference has a digest and the digest header has a matching algorithm, compare
             // them and return an error if they don't match.
             if let Some(img_digest) = image.digest() {
@@ -1016,23 +994,10 @@ impl Client {
 
             Ok(digest)
         } else {
-            debug!("GET image manifest from {}", url);
-            let res = self
-                .send_pull(image, || {
-                    Ok(self
-                        .request(Method::GET, &url)?
-                        .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST))
-                })
-                .await?;
-            let status = res.status();
-            trace!(headers = ?res.headers(), "Got Headers");
-            let headers = res.headers().clone();
-            let effective_url = response_url(&res, &url);
-            let body = transport::collect_metadata(res.into_body()).await?;
-            validate_registry_response(status, &body, &effective_url)?;
-
-            validate_digest(&body, digest_header_value(headers)?, image.digest())
-                .map_err(OciDistributionError::from)
+            drop(res);
+            self.pull_manifest_raw_with_stored_auth(image, MIME_TYPES_DISTRIBUTION_MANIFEST)
+                .await
+                .map(|(_, digest)| digest)
         }
     }
 
@@ -1226,13 +1191,8 @@ impl Client {
                     .apply_accept(accepted_media_types))
             })
             .await?;
-        let status = res.status();
         let headers = res.headers().clone();
-        let effective_url = response_url(&res, &url);
-        let body = transport::collect_metadata(res.into_body()).await?;
-
-        validate_registry_response(status, &body, &effective_url)?;
-
+        let body = metadata(res, &url).await?;
         let digest_header = digest_header_value(headers)?;
         let digest = validate_digest(&body, digest_header, image.digest())?;
 
@@ -1405,6 +1365,9 @@ impl Client {
     ) -> Result<()> {
         let (response, url) = self.pull_blob_response(image, &layer, None, None).await?;
 
+        if !response.status().is_success() {
+            return Err(response_error(response, &url).await);
+        }
         // The layer digest also verifies an identical Docker-Content-Digest header.
         let layer_digest = layer.as_layer_descriptor().digest.to_string();
         let mut maybe_header_digester = digest_header_value(response.headers().clone())?
@@ -1413,12 +1376,6 @@ impl Client {
             .transpose()?;
         let mut layer_digester = Digester::new(&layer_digest)?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let effective_url = response_url(&response, &url);
-            let body = transport::collect_metadata(response.into_body()).await?;
-            return validate_registry_response(status, &body, &effective_url);
-        }
         let mut stream = response.into_body().into_data_stream();
 
         let mut out = pin!(out);
@@ -1525,11 +1482,7 @@ impl Client {
             StatusCode::PARTIAL_CONTENT => Ok(BlobResponse::Partial(
                 stream_from_response(response, &url, &layer, false).await?,
             )),
-            _ => {
-                let effective_url = response_url(&response, &url);
-                let body = transport::collect_metadata(response.into_body()).await?;
-                Err(registry_error(status, &body, &effective_url))
-            }
+            _ => Err(response_error(response, &url).await),
         }
     }
 
@@ -1648,8 +1601,7 @@ impl Client {
             .header(CONTENT_LENGTH, 0)
             .send()
             .await?;
-        self.extract_location_header(image, res, url.as_str(), &StatusCode::CREATED)
-            .await
+        self.blob_location(image, res, url.as_str(), digest).await
     }
 
     /// Pushes a layer to a registry as a monolithical blob.
@@ -1681,8 +1633,7 @@ impl Client {
             .await?;
 
         // Returns location
-        self.extract_location_header(image, res, &url, &StatusCode::CREATED)
-            .await
+        self.blob_location(image, res, &url, blob_digest).await
     }
 
     /// Pushes a layer to a registry as a monolithical blob.
@@ -1718,8 +1669,7 @@ impl Client {
             .await?;
 
         // Returns location
-        self.extract_location_header(image, res, &url, &StatusCode::CREATED)
-            .await
+        self.blob_location(image, res, &url, blob_digest).await
     }
 
     /// Pushes a single chunk of a blob to a registry, as part of a chunked blob upload.
@@ -1874,8 +1824,7 @@ impl Client {
             .send()
             .await?;
 
-        self.extract_location_header(image, res, url.as_str(), &StatusCode::CREATED)
-            .await?;
+        self.blob_location(image, res, url.as_str(), digest).await?;
 
         Ok(())
     }
@@ -2030,18 +1979,14 @@ impl Client {
                     .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST))
             })
             .await?;
-        let status = res.status();
-        let effective_url = response_url(&res, &url);
         let filters_header = res
             .headers()
             .get(OCI_FILTERS_APPLIED_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body = transport::collect_metadata(res.into_body()).await?;
-
-        // Per the OCI Distribution Spec, a 404 on the native referrers endpoint means the
-        // registry does not support it; fall back to the referrers tag schema.
-        if status == StatusCode::NOT_FOUND {
+        // Only a complete 404 can select the legacy tag endpoint.
+        if res.status() == StatusCode::NOT_FOUND {
+            error_body(res, &url).await?;
             debug!(
                 url = %url,
                 "Native referrers API returned 404; falling back to OCI referrers tag schema"
@@ -2051,7 +1996,7 @@ impl Client {
                 .await;
         }
 
-        validate_registry_response(status, &body, &effective_url)?;
+        let body = metadata(res, &url).await?;
         let mut index: OciImageIndex = serde_json::from_slice(&body)
             .map_err(|e| OciDistributionError::ManifestParsingError(e.to_string()))?;
 
@@ -2181,6 +2126,20 @@ impl Client {
         self.list_page(image, auth, &url, n, last).await
     }
 
+    async fn blob_location(
+        &self,
+        image: &Reference,
+        res: transport::Response,
+        url: &str,
+        digest: &str,
+    ) -> Result<String> {
+        if res.status() == StatusCode::CREATED {
+            check_blob_digest(res.headers(), digest)?;
+        }
+        self.extract_location_header(image, res, url, &StatusCode::CREATED)
+            .await
+    }
+
     /// Returns the `Location` header of a response that has the expected status.
     ///
     /// `url` is the URL that the response came from. The function uses it only
@@ -2221,6 +2180,67 @@ impl Client {
     }
 }
 
+// A registry may omit the digest or use a different algorithm.
+fn check_blob_digest(headers: &HeaderMap, digest: &str) -> Result<()> {
+    for header in headers.get_all(crate::digest::DOCKER_DIGEST_HEADER) {
+        let actual = header.to_str()?;
+        if !actual.is_empty()
+            && actual != digest
+            && Digest::new(actual)?.algorithm == Digest::new(digest)?.algorithm
+        {
+            return Err(DigestError::VerificationError {
+                expected: digest.into(),
+                actual: actual.into(),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn metadata(res: transport::Response, url: &str) -> Result<bytes::Bytes> {
+    if res.status() != StatusCode::OK {
+        return Err(response_error(res, url).await);
+    }
+    transport::collect_metadata(res.into_body()).await
+}
+
+// Retain the observed HTTP status even if the diagnostic stream fails.
+// A plain 404/410 denotes absence to callers. An incomplete envelope
+// must never be treated as a plain missing-object response.
+async fn error_body(res: transport::Response, url: &str) -> Result<bytes::Bytes> {
+    let status = res.status();
+    let absence = matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE);
+    // Allow some room for verbose messages around the typed absence codes.
+    let limit = if absence {
+        ABSENCE_BYTES
+    } else {
+        DIAGNOSTIC_BYTES
+    };
+    transport::collect_limited(res.into_body(), limit)
+        .await
+        .map_err(|_| {
+            if absence {
+                OciDistributionError::RegistryError {
+                    code: status.as_u16(),
+                    url: url.into(),
+                    envelope: OciEnvelope { errors: vec![] },
+                }
+            } else {
+                registry_error(status, b"response body unavailable or too large", url)
+            }
+        })
+}
+
+async fn response_error(res: transport::Response, url: &str) -> OciDistributionError {
+    let status = res.status();
+    let url = response_url(&res, url);
+    match error_body(res, &url).await {
+        Ok(body) => registry_error(status, &body, &url),
+        Err(error) => error,
+    }
+}
+
 /// Builds the error that corresponds to a non-`200 OK` registry response.
 ///
 /// The OCI spec technically does not allow any codes but 200, 500, 401, and 404.
@@ -2249,14 +2269,29 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
             match serde_json::from_slice::<OciEnvelope>(body) {
                 // According to the OCI spec, we should see an error in the message body.
                 Ok(mut envelope) => {
-                    // Keep every typed code for absence and retry classification. Drop
-                    // oversized free-form data rather than retaining the metadata buffer.
-                    if body.len() > DIAGNOSTIC_BYTES {
+                    // Keep the complete set of codes or none. A prefix could
+                    // incorrectly classify a mixed response as absence.
+                    let bytes = envelope
+                        .errors
+                        .iter()
+                        .map(|e| {
+                            std::mem::size_of::<OciError>()
+                                + match &e.code {
+                                    OciErrorCode::Other(code) => code.len(),
+                                    _ => 0,
+                                }
+                        })
+                        .sum::<usize>();
+                    if bytes > DIAGNOSTIC_BYTES {
+                        envelope.errors = Vec::new();
+                    }
+                    if bytes + body.len() > DIAGNOSTIC_BYTES {
                         for error in &mut envelope.errors {
                             error.message = String::new();
                             error.detail = serde_json::Value::Null;
                         }
                     }
+                    envelope.errors.shrink_to_fit();
                     OciDistributionError::RegistryError {
                         code: s.as_u16(),
                         envelope,
@@ -2281,21 +2316,12 @@ pub(crate) fn registry_error(status: StatusCode, body: &[u8], url: &str) -> OciD
     }
 }
 
-/// Returns `Ok(())` if `status` is `200 OK`, otherwise returns the error built
-/// by [`registry_error`].
-pub(crate) fn validate_registry_response(status: StatusCode, body: &[u8], url: &str) -> Result<()> {
-    if status == StatusCode::OK {
-        Ok(())
-    } else {
-        Err(registry_error(status, body, url))
-    }
-}
-
 // Token responses are small JSON documents. Refusals are copied to all
 // exchange waiters, so keep diagnostics much smaller and retain the status
 // even if the response body is unavailable or exceeds the budget.
 const TOKEN_BYTES: usize = 1024 * 1024;
 const DIAGNOSTIC_BYTES: usize = 8 * 1024;
+const ABSENCE_BYTES: usize = 2 * DIAGNOSTIC_BYTES;
 
 fn diagnostic(body: &[u8]) -> String {
     if body.len() <= DIAGNOSTIC_BYTES {
@@ -2368,18 +2394,15 @@ async fn stream_from_response(
     layer: impl AsLayerDescriptor,
     verify: bool,
 ) -> Result<SizedStream> {
-    let status = response.status();
-    let effective_url = response_url(&response, url);
+    if !response.status().is_success() {
+        return Err(response_error(response, url).await);
+    }
     let headers = response.headers().clone();
     let content_length = response
         .body()
         .size_hint()
         .exact()
         .or_else(|| content_length_header(&headers));
-    if !status.is_success() {
-        let body = transport::collect_metadata(response.into_body()).await?;
-        return Err(registry_error(status, &body, &effective_url));
-    }
     let stream = response
         .into_body()
         .into_data_stream()
@@ -2922,6 +2945,9 @@ impl ClientConfig {
             .extend(reference.repository().split('/'))
             .push("referrers")
             .push(digest);
+        if let Some(ns) = reference.namespace() {
+            url.query_pairs_mut().append_pair("ns", ns);
+        }
         if let Some(at) = artifact_type {
             url.query_pairs_mut().append_pair("artifactType", at);
         }
@@ -3091,12 +3117,11 @@ mod test {
 
     #[test]
     fn test_validate_registry_response_server_error_non_utf8_body() {
-        let err = validate_registry_response(
+        let err = registry_error(
             StatusCode::BAD_GATEWAY,
             &[0xff, 0xfe, b'o', b'k'],
             "https://example.com",
-        )
-        .expect_err("5xx should be an error");
+        );
         match err {
             OciDistributionError::ServerError { code, message, .. } => {
                 assert_eq!(502, code);
@@ -3108,12 +3133,11 @@ mod test {
 
     #[test]
     fn test_validate_registry_response_unknown_error_code() {
-        let err = validate_registry_response(
+        let err = registry_error(
             StatusCode::CONFLICT,
             br#"{"errors":[{"code":"ARTIFACT_LOCKED","message":"artifact is locked"}]}"#,
             "https://example.com",
-        )
-        .expect_err("4xx should be an error");
+        );
         match err {
             OciDistributionError::RegistryError {
                 code,
@@ -3207,12 +3231,11 @@ mod test {
 
     #[test]
     fn unfollowed_redirects_are_reported_as_a_transport_problem() {
-        let err = validate_registry_response(
+        let err = registry_error(
             StatusCode::TEMPORARY_REDIRECT,
             b"",
             "https://registry.example/v2/repo/blobs/sha256:abc",
-        )
-        .expect_err("3xx should be an error");
+        );
         match err {
             OciDistributionError::ServerError { code, message, .. } => {
                 assert_eq!(307, code);
