@@ -126,7 +126,7 @@ async fn identical_cold_and_refresh_challenges_share_success_or_refusal() {
         for result in [a, b, c, d] {
             if refuse {
                 assert!(
-                    matches!(result, Err(Error::AuthenticationFailure(reason)) if reason == "fixture refusal")
+                    matches!(result, Err(Error::AuthenticationFailure { reason, .. }) if reason == "fixture refusal")
                 );
             } else {
                 result.unwrap();

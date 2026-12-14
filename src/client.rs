@@ -251,20 +251,26 @@ impl Client {
     }
 
     /// Checks if we got a token, if we don't - create it and store it in cache.
+    ///
+    /// Returns an error if the token cannot be obtained.
     async fn get_auth_token(
         &self,
         reference: &Reference,
         op: RegistryOperation,
-    ) -> Option<RegistryTokenType> {
+    ) -> Result<Option<RegistryTokenType>> {
         let registry = reference.resolve_registry();
-        let auth = self.auth_store.read().await.get(registry)?.clone();
+        let Some(auth) = self.auth_store.read().await.get(registry).cloned() else {
+            return Ok(None);
+        };
         match self.tokens.get(reference, op).await {
-            Some(token) => Some(token),
+            Some(token) => Ok(Some(token)),
             None => {
-                let token = self._auth(reference, &auth, op).await.ok()??;
+                let Some(token) = self._auth(reference, &auth, op).await? else {
+                    return Ok(None);
+                };
                 let credential = token.token.clone();
                 self.tokens.store(reference, op, token).await;
-                Some(credential)
+                Ok(Some(credential))
             }
         }
     }
@@ -779,9 +785,10 @@ impl Client {
                 return Ok(None);
             }
             None => {
-                return Err(OciDistributionError::AuthenticationFailure(
-                    "invalid registry authentication challenge".into(),
-                ))
+                return Err(OciDistributionError::AuthenticationFailure {
+                    status: res.status().as_u16(),
+                    reason: "invalid registry authentication challenge".into(),
+                })
             }
         };
         drop(res);
@@ -832,10 +839,13 @@ impl Client {
                     challenge,
                 ))
             }
-            _ => {
+            status => {
                 let reason = response_text(auth_res).await?;
-                debug!("Failed to authenticate for image '{:?}'", image);
-                Err(OciDistributionError::AuthenticationFailure(reason))
+                debug!(%status, "Token request failed");
+                Err(OciDistributionError::AuthenticationFailure {
+                    status: status.as_u16(),
+                    reason,
+                })
             }
         }
     }
@@ -1880,6 +1890,12 @@ impl Client {
 
     /// Pulls the referrers for the given image filtering by the optionally provided artifact type.
     ///
+    /// The referrers API is defined on the digest of a manifest, so `image` must be a
+    /// reference by digest. For a reference by tag, this function returns
+    /// [`OciDistributionError::DigestRequired`] and sends no request. To get the
+    /// referrers of a tag, resolve the tag with [`Client::fetch_manifest_digest`] and
+    /// build the reference by digest with [`Reference::clone_with_digest`].
+    ///
     /// Implements the [OCI Distribution Spec referrers API][oci-referrers] with an automatic
     /// fallback to the [referrers tag schema][oci-tag-schema] when the registry returns a
     /// `404 Not Found` for the native endpoint (as required by the spec).
@@ -1889,6 +1905,10 @@ impl Client {
     /// defines a fallback: the referrers index is stored as a regular OCI Image Index
     /// under a tag derived from the subject digest by replacing `:` with `-`
     /// (e.g. `sha256:abc…` → tag `sha256-abc…`).
+    ///
+    /// A registry may ignore the `artifact_type` filter. It reports a filter that it
+    /// applied in the `OCI-Filters-Applied` header of the response. When the registry
+    /// does not report the filter, it is applied client-side.
     ///
     /// When the fallback is used, `artifact_type` filtering is applied client-side,
     /// since the tag schema stores a single unfiltered index with no query-parameter
@@ -1916,6 +1936,11 @@ impl Client {
             .await?;
         let status = res.status();
         let effective_url = response_url(&res, &url);
+        let filters_header = res
+            .headers()
+            .get(OCI_FILTERS_APPLIED_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = transport::collect(res.into_body()).await?;
 
         // Per the OCI Distribution Spec, a 404 on the native referrers endpoint means the
@@ -1931,10 +1956,27 @@ impl Client {
         }
 
         validate_registry_response(status, &body, &effective_url)?;
-        let manifest = serde_json::from_slice(&body)
+        let mut index: OciImageIndex = serde_json::from_slice(&body)
             .map_err(|e| OciDistributionError::ManifestParsingError(e.to_string()))?;
 
-        Ok(manifest)
+        // The registry may ignore the filter. It reports a filter that it applied in a
+        // header (spec v1.1.1), or in an annotation of the index (spec v1.1.0-rc1).
+        if let Some(at) = artifact_type {
+            let filters_annotation = index
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(REFERRERS_FILTERS_APPLIED_ANNOTATION))
+                .map(String::as_str);
+            if !is_referrers_filter_applied(filters_header.as_deref(), ARTIFACT_TYPE_FILTER)
+                && !is_referrers_filter_applied(filters_annotation, ARTIFACT_TYPE_FILTER)
+            {
+                index
+                    .manifests
+                    .retain(|entry| entry.artifact_type.as_deref() == Some(at));
+            }
+        }
+
+        Ok(index)
     }
 
     /// Pulls the referrers index using the OCI referrers tag schema fallback.
@@ -1952,11 +1994,9 @@ impl Client {
         image: &Reference,
         artifact_type: Option<&str>,
     ) -> Result<OciImageIndex> {
-        let digest = image.digest().ok_or_else(|| {
-            OciDistributionError::GenericError(Some(
-                "Getting referrers for a tag is not supported".into(),
-            ))
-        })?;
+        let digest = image
+            .digest()
+            .ok_or_else(|| OciDistributionError::DigestRequired(image.whole()))?;
 
         let fallback_tag = digest.replace(':', "-");
         let fallback_ref = Reference::with_tag(
@@ -2171,6 +2211,20 @@ fn content_length_header(headers: &HeaderMap) -> Option<u64> {
     headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
 }
 
+/// The header in which a registry lists the filters it applied to a referrers response.
+const OCI_FILTERS_APPLIED_HEADER: &str = "OCI-Filters-Applied";
+/// The index annotation which had the role of [`OCI_FILTERS_APPLIED_HEADER`] in version
+/// 1.1.0-rc1 of the distribution specification.
+const REFERRERS_FILTERS_APPLIED_ANNOTATION: &str = "org.opencontainers.referrers.filtersApplied";
+/// The name of the `artifactType` filter in the list of applied filters.
+const ARTIFACT_TYPE_FILTER: &str = "artifactType";
+
+/// Returns whether `requested` is in `applied`, the comma-separated list of the filters
+/// that a registry applied to a referrers response.
+fn is_referrers_filter_applied(applied: Option<&str>, requested: &str) -> bool {
+    applied.is_some_and(|applied| applied.split(',').any(|filter| filter == requested))
+}
+
 /// Returns an empty OCI Image Index, as used when no referrers exist.
 fn empty_image_index() -> OciImageIndex {
     OciImageIndex {
@@ -2349,7 +2403,7 @@ impl<'a> RequestBuilderWrapper<'a> {
             return Ok(self);
         }
 
-        let Some(token) = self.client.get_auth_token(image, op).await else {
+        let Some(token) = self.client.get_auth_token(image, op).await? else {
             return Ok(self);
         };
         self.apply_token(token)
@@ -2687,11 +2741,9 @@ impl ClientConfig {
         reference: &Reference,
         artifact_type: Option<&str>,
     ) -> Result<String> {
-        let digest = reference.digest().ok_or_else(|| {
-            OciDistributionError::GenericError(Some(
-                "Getting referrers for a tag is not supported".into(),
-            ))
-        })?;
+        let digest = reference
+            .digest()
+            .ok_or_else(|| OciDistributionError::DigestRequired(reference.whole()))?;
 
         let registry = reference.resolve_registry();
         let base = format!(
@@ -2861,6 +2913,21 @@ mod test {
 
     use crate::errors::OciErrorCode;
     use crate::manifest::{self, OciDescriptor, IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE};
+
+    #[rstest]
+    #[case::missing(None, false)]
+    #[case::empty(Some(""), false)]
+    #[case::single_match(Some("artifactType"), true)]
+    #[case::match_in_list(Some("digest,artifactType,mediaType"), true)]
+    #[case::unrelated_filter(Some("digest"), false)]
+    #[case::partial_match(Some("artifactTypeSuffix"), false)]
+    #[case::wrong_case(Some("artifacttype"), false)]
+    fn test_is_referrers_filter_applied(#[case] applied: Option<&str>, #[case] expected: bool) {
+        assert_eq!(
+            is_referrers_filter_applied(applied, ARTIFACT_TYPE_FILTER),
+            expected
+        );
+    }
 
     #[test]
     fn test_validate_registry_response_server_error_non_utf8_body() {

@@ -19,13 +19,15 @@ pub(super) fn challenge<'a>(
     requested: &'a Url,
     response: &Response,
 ) -> impl std::future::Future<Output = crate::errors::Result<Option<Challenge>>> + 'a {
+    let status = response.status().as_u16();
     let parsed = parse_challenge(requested, response);
     async move {
         if let Some(Challenge::Bearer(challenge)) = &parsed {
             if !allowed_realm(requested, &challenge.realm).await {
-                return Err(crate::errors::OciDistributionError::AuthenticationFailure(
-                    "untrusted registry token realm".into(),
-                ));
+                return Err(crate::errors::OciDistributionError::AuthenticationFailure {
+                    status,
+                    reason: "untrusted registry token realm".into(),
+                });
             }
         }
         Ok(parsed)
@@ -144,7 +146,10 @@ pub(super) fn exchange_error(
 ) -> crate::errors::OciDistributionError {
     use crate::errors::OciDistributionError::*;
     match error.as_ref() {
-        AuthenticationFailure(message) => AuthenticationFailure(message.clone()),
+        AuthenticationFailure { status, reason } => AuthenticationFailure {
+            status: *status,
+            reason: reason.clone(),
+        },
         RegistryTokenDecodeError(message) => RegistryTokenDecodeError(message.clone()),
         _ => TransportError(Box::new(error.clone())),
     }

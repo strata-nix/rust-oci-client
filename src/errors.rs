@@ -7,15 +7,23 @@ pub use crate::digest::DigestError;
 /// Errors that can be raised while interacting with an OCI registry
 #[derive(Error, Debug)]
 pub enum OciDistributionError {
-    /// Authentication error
-    #[error("Authentication failure: {0}")]
-    AuthenticationFailure(String),
+    /// A registry challenge or token exchange failed.
+    #[error("Authentication failure (HTTP {status})")]
+    AuthenticationFailure {
+        /// HTTP status of the failed exchange or rejected challenge.
+        status: u16,
+        /// Challenge diagnostic or token response body. May be sensitive.
+        reason: String,
+    },
     #[error("Failed to convert Config into ConfigFile: {0}")]
     /// Transparent wrapper around `std::string::FromUtf8Error`
     ConfigConversionError(String),
     /// An error occurred with a digest operation
     #[error("Digest error: {0}")]
     DigestError(#[from] DigestError),
+    /// The operation needs a reference by digest, and the reference has none
+    #[error("Reference {0} has no digest, and this operation requires one")]
+    DigestRequired(String),
     /// Generic error, might provide an explanation message
     #[error("Generic error: {0:?}")]
     GenericError(Option<String>),

@@ -328,7 +328,7 @@ async fn unsafe_realms_never_receive_a_request() {
                 client
                     .pull_manifest_raw(&image(), &credentials(), &[])
                     .await,
-                Err(Error::AuthenticationFailure(_))
+                Err(Error::AuthenticationFailure { .. })
             ),
             "{realm}"
         );
@@ -350,7 +350,7 @@ async fn token_refusal_does_not_become_a_cache_miss_or_anonymous_retry() {
     });
     assert!(
         matches!(client.pull_manifest_raw(&image(), &credentials(), &[]).await,
-        Err(Error::AuthenticationFailure(reason)) if reason == "refused")
+        Err(Error::AuthenticationFailure { reason, .. }) if reason == "refused")
     );
 }
 
@@ -465,7 +465,7 @@ async fn cached_token_never_bypasses_challenge_validation_or_downgrades_to_basic
             client
                 .pull_manifest_raw(&image(), &credentials(), &[])
                 .await,
-            Err(Error::UnauthorizedError { .. } | Error::AuthenticationFailure(_))
+            Err(Error::UnauthorizedError { .. } | Error::AuthenticationFailure { .. })
         ));
     }
     let client = registry(|step, _| {
