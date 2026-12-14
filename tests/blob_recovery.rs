@@ -83,7 +83,7 @@ async fn range_recovery_uses_authenticated_get_and_preserves_the_digest() {
         .await;
     let mut bytes = Vec::new();
     let mut failures = Vec::new();
-    client
+    let verified = client
         .pull_blob_with_recovery(&image, &digest(), Some(6), &mut bytes, POLICY, |retry| {
             failures.push((retry.attempt, retry.status));
             future::ready(())
@@ -91,6 +91,7 @@ async fn range_recovery_uses_authenticated_get_and_preserves_the_digest() {
         .await
         .unwrap();
 
+    assert_eq!(verified, 6);
     assert_eq!(bytes, b"abcdef");
     assert_eq!(failures, [(1, None), (2, None)]);
     let requests = requests.lock().await;

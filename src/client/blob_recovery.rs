@@ -45,7 +45,7 @@ impl Client {
     /// The caller controls retry delays through `wait_before_retry`, including honoring
     /// any server delay. Dropping the returned future cancels the pull or its retry wait.
     /// After an error or cancellation, the output may hold an unverified prefix. Only
-    /// a successful return verifies the complete digest and any declared size.
+    /// a successful return verifies the digest and declared size and returns the byte count.
     pub async fn pull_blob_with_recovery<W, Wait, Waiting>(
         &self,
         image: &Reference,
@@ -54,7 +54,7 @@ impl Client {
         out: W,
         recovery: BlobRecovery,
         mut wait_before_retry: Wait,
-    ) -> Result<()>
+    ) -> Result<u64>
     where
         W: AsyncWrite,
         Wait: FnMut(BlobRetry) -> Waiting,
@@ -92,7 +92,7 @@ impl Client {
                         None => {
                             blob.verify(digest)?;
                             out.flush().await?;
-                            return Ok(());
+                            return Ok(blob.offset);
                         }
                         Some(error) => error,
                     }
