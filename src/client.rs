@@ -313,7 +313,7 @@ impl Client {
         }
 
         let retry = request()?;
-        match pull_auth::challenge(&retry.url, &response) {
+        match pull_auth::challenge(&retry.url, &response).await? {
             Some(pull_auth::Challenge::Basic) if cached.is_none() => {
                 let RegistryAuth::Basic(user, password) = auth else {
                     return Ok(response);
@@ -328,11 +328,6 @@ impl Client {
             }
             Some(pull_auth::Challenge::Bearer(challenge)) => {
                 drop(response);
-                if !pull_auth::allowed_realm(&retry.url, &challenge.realm).await {
-                    return Err(OciDistributionError::AuthenticationFailure(
-                        "untrusted registry token realm".into(),
-                    ));
-                }
                 // Only the exchange is shared. Each waiter validates its own
                 // challenge and replays its own resource request at most once.
                 let flight = self
@@ -766,16 +761,15 @@ impl Client {
             )));
         }
 
-        let res = self.request(Method::GET, &url)?.send().await?;
-        let dist_hdr = match res.headers().get(WWW_AUTHENTICATE) {
-            Some(h) => h,
-            None => return Ok(None),
-        };
-
-        let challenge = match BearerChallenge::try_from(dist_hdr) {
-            Ok(c) => c,
-            Err(e) => {
-                debug!(error = ?e, "Falling back to HTTP Basic Auth");
+        let request = self.request(Method::GET, &url)?;
+        let requested = request.url.clone();
+        let res = request.send().await?;
+        if !res.headers().contains_key(WWW_AUTHENTICATE) {
+            return Ok(None);
+        }
+        let challenge = match pull_auth::challenge(&requested, &res).await? {
+            Some(pull_auth::Challenge::Bearer(challenge)) => challenge,
+            Some(pull_auth::Challenge::Basic) => {
                 if let RegistryAuth::Basic(username, password) = authentication {
                     return Ok(Some(TokenCacheValue::new(
                         RegistryTokenType::Basic(username.to_string(), password.to_string()),
@@ -784,7 +778,13 @@ impl Client {
                 }
                 return Ok(None);
             }
+            None => {
+                return Err(OciDistributionError::AuthenticationFailure(
+                    "invalid registry authentication challenge".into(),
+                ))
+            }
         };
+        drop(res);
 
         self.exchange_bearer(image, authentication, operation, challenge)
             .await

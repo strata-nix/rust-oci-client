@@ -1,4 +1,4 @@
-//! Validate challenges before sending a pull credential or contacting a token service.
+//! Validate challenges before sending a registry credential or contacting a token service.
 use std::net::{IpAddr, Ipv4Addr};
 
 use http::header::WWW_AUTHENTICATE;
@@ -13,7 +13,26 @@ pub(super) enum Challenge {
     Bearer(BearerChallenge),
 }
 
-pub(super) fn challenge(requested: &Url, response: &Response) -> Option<Challenge> {
+// Both explicit discovery and request-driven reads must validate the
+// effective resource and token destination before exchanging credentials.
+pub(super) fn challenge<'a>(
+    requested: &'a Url,
+    response: &Response,
+) -> impl std::future::Future<Output = crate::errors::Result<Option<Challenge>>> + 'a {
+    let parsed = parse_challenge(requested, response);
+    async move {
+        if let Some(Challenge::Bearer(challenge)) = &parsed {
+            if !allowed_realm(requested, &challenge.realm).await {
+                return Err(crate::errors::OciDistributionError::AuthenticationFailure(
+                    "untrusted registry token realm".into(),
+                ));
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+fn parse_challenge(requested: &Url, response: &Response) -> Option<Challenge> {
     // The transport follows redirects. Require evidence of the final origin
     // and resource before allowing a response to solicit credentials.
     let EffectiveUrl(uri) = response.extensions().get()?;
@@ -80,7 +99,7 @@ fn blocked(addr: IpAddr) -> bool {
         || matches!(v4.octets(), [100, 100, 100, 200] | [168, 63, 129, 16])
 }
 
-pub(super) async fn allowed_realm(registry: &Url, realm: &str) -> bool {
+async fn allowed_realm(registry: &Url, realm: &str) -> bool {
     let Ok(url) = Url::parse(realm) else {
         return false;
     };

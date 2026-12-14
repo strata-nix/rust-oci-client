@@ -510,3 +510,47 @@ async fn expired_or_unusable_lifetimes_do_not_survive_the_operation() {
         }
     }
 }
+
+#[tokio::test]
+async fn explicit_registry_auth_accepts_basic_and_provider_service() {
+    for operation in [RegistryOperation::Pull, RegistryOperation::Push] {
+        let basic = registry(|step, req| {
+            assert_eq!(step, 0);
+            challenge(&req.uri().to_string(), r#"Basic realm="registry""#)
+        });
+        assert_eq!(
+            basic
+                .auth(&image(), &credentials(), operation)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let client = registry(move |step, req| match step {
+            0 => {
+                assert_eq!(req.uri(), "https://registry.example/v2/");
+                challenge(&req.uri().to_string(), BEARER)
+            }
+            1 => {
+                assert_eq!(req.headers()[AUTHORIZATION], BASIC);
+                assert!(req.headers()[AUTHORIZATION].is_sensitive());
+                let actions = match operation {
+                    RegistryOperation::Pull => "pull",
+                    RegistryOperation::Push => "pull%2Cpush",
+                };
+                assert_eq!(req.uri().to_string(),
+                    format!("https://192.0.2.1/token?scope=repository%3Acache%3A{actions}&service=registry"));
+                Response::new(Body::from(r#"{"token":"fixture"}"#))
+            }
+            _ => panic!("unexpected request"),
+        });
+        assert_eq!(
+            client
+                .auth(&image(), &credentials(), operation)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("fixture")
+        );
+    }
+}
