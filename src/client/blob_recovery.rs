@@ -10,7 +10,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::{response_error, Client};
 use crate::{
-    digest::{digest_header_value, Digest, DigestError, Digester},
+    digest::{digest_headers, DigestError, Digester},
     errors::{OciDistributionError, Result},
     transport, Reference,
 };
@@ -67,7 +67,7 @@ impl Client {
             total: declared_size,
             accept_ranges: false,
             digester: Digester::new(digest)?,
-            header_digest: None,
+            header_digests: Vec::new(),
         };
         let mut range_requested = false;
         let attempts = recovery.max_attempts.max(1);
@@ -86,7 +86,11 @@ impl Client {
                 Ok(response) if response.status().is_success() => {
                     let size =
                         blob.response_size(response.status(), response.headers(), range_requested)?;
-                    blob.observe_digest(digest, digest_header_value(response.headers().clone())?)?;
+                    for value in digest_headers(response.headers(), Some(digest))? {
+                        if value != digest {
+                            blob.observe_digest(value)?;
+                        }
+                    }
                     retry.retry_after = retry_after(response.headers());
                     match blob.read(response.into_body(), size, out.as_mut()).await? {
                         None => {
@@ -210,7 +214,7 @@ struct Blob {
     total: Option<u64>,
     accept_ranges: bool,
     digester: Digester,
-    header_digest: Option<(String, Digester)>,
+    header_digests: Vec<(String, Digester)>,
 }
 
 struct ResponseSize {
@@ -288,28 +292,20 @@ impl Blob {
         Ok(())
     }
 
-    fn observe_digest(&mut self, digest: &str, header: Option<String>) -> Result<()> {
-        let Some(header) = header else { return Ok(()) };
-        if header == digest
-            || self
-                .header_digest
-                .as_ref()
-                .is_some_and(|(known, _)| known == &header)
-        {
+    fn observe_digest(&mut self, header: &str) -> Result<()> {
+        if self.header_digests.iter().any(|(known, _)| known == header) {
             return Ok(());
         }
-        if Digest::new(&header)?.algorithm == Digest::new(digest)?.algorithm {
-            return Err(DigestError::VerificationError {
-                expected: digest.to_owned(),
-                actual: header,
-            }
-            .into());
-        }
-        if self.header_digest.is_some() || self.offset != 0 {
+        if self.offset != 0
+            || self
+                .header_digests
+                .iter()
+                .any(|(known, _)| known.split(':').next() == header.split(':').next())
+        {
             return Err(invalid_blob("blob digest header changed across attempts"));
         }
-        let digester = Digester::new(&header)?;
-        self.header_digest = Some((header, digester));
+        self.header_digests
+            .push((header.to_owned(), Digester::new(header)?));
         Ok(())
     }
 
@@ -356,7 +352,7 @@ impl Blob {
                 .ok_or_else(|| invalid_blob("blob overflows its size"))?;
             out.write_all(&bytes).await?;
             self.digester.update(&bytes);
-            if let Some((_, digester)) = self.header_digest.as_mut() {
+            for (_, digester) in &mut self.header_digests {
                 digester.update(&bytes);
             }
             self.offset = offset;
@@ -369,7 +365,7 @@ impl Blob {
     }
 
     fn verify(&mut self, digest: &str) -> Result<()> {
-        if let Some((expected, digester)) = &mut self.header_digest {
+        for (expected, digester) in &mut self.header_digests {
             verify_digest(expected, digester.finalize())?;
         }
         verify_digest(digest, self.digester.finalize())

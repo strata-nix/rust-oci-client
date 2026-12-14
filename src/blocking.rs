@@ -759,7 +759,13 @@ impl Client {
         );
         self.block_on(async move {
             inner
-                .push_chunk(&location, None, &image, data, start_byte)
+                .push_chunk(
+                    &location,
+                    &crate::client::UploadAuth::Registry,
+                    &image,
+                    data,
+                    start_byte,
+                )
                 .await
         })
     }
@@ -778,7 +784,12 @@ impl Client {
         );
         self.block_on(async move {
             inner
-                .end_push_chunked_session(&location, None, &image, &digest)
+                .end_push_chunked_session(
+                    &location,
+                    &crate::client::UploadAuth::Registry,
+                    &image,
+                    &digest,
+                )
                 .await
         })
     }

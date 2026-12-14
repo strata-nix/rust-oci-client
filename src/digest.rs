@@ -16,6 +16,9 @@ pub enum DigestError {
     /// Invalid digest header
     #[error("Invalid digest header: {0}")]
     InvalidHeader(#[from] http::header::ToStrError),
+    /// Invalid digest encoding or length
+    #[error("Invalid digest encoding")]
+    InvalidEncoding,
     /// Invalid digest algorithm found
     #[error("Unsupported digest algorithm: {0}")]
     UnsupportedAlgorithm(String),
@@ -100,18 +103,75 @@ impl Digester {
     }
 }
 
-/// Helper for extracting `Docker-Content-Digest` header from manifest GET or HEAD request.
-pub fn digest_header_value(headers: HeaderMap) -> Result<Option<String>> {
-    headers
-        .get(DOCKER_DIGEST_HEADER)
-        .and_then(|hv| {
-            hv.to_str()
-                // Treat present but empty header as missing
-                .map(|s| (!s.is_empty()).then(|| s.to_string()))
-                .transpose()
-        })
-        .transpose()
-        .map_err(DigestError::from)
+// Preserve the first advertised digest as canonical, but check every
+// occurrence. There can be at most one distinct value per supported algorithm.
+pub(crate) fn digest_headers<'a>(
+    headers: &'a HeaderMap,
+    expected: Option<&str>,
+) -> Result<impl Iterator<Item = &'a str> + use<'a>> {
+    let mut values = [None; 3];
+    let mut count = 0;
+    for header in headers.get_all(DOCKER_DIGEST_HEADER) {
+        let value = header.to_str()?;
+        if value.is_empty() {
+            continue;
+        }
+        let parsed = Digest::new(value)?;
+        let length = match parsed.algorithm {
+            "sha256" => 64,
+            "sha384" => 96,
+            "sha512" => 128,
+            other => return Err(DigestError::UnsupportedAlgorithm(other.into())),
+        };
+        if parsed.digest.len() != length
+            || !parsed
+                .digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(DigestError::InvalidEncoding);
+        }
+        let same_algorithm = |other: &&str| {
+            other
+                .split_once(':')
+                .is_some_and(|(alg, _)| alg == parsed.algorithm)
+        };
+        if let Some(previous) = values[..count]
+            .iter()
+            .flatten()
+            .copied()
+            .find(same_algorithm)
+        {
+            if previous == value {
+                continue;
+            }
+            return Err(DigestError::VerificationError {
+                expected: previous.into(),
+                actual: value.into(),
+            });
+        }
+        if let Some(reference) = expected.filter(same_algorithm) {
+            if reference != value {
+                return Err(DigestError::VerificationError {
+                    expected: reference.into(),
+                    actual: value.into(),
+                });
+            }
+        }
+        values[count] = Some(value);
+        count += 1;
+    }
+    Ok(values.into_iter().flatten())
+}
+
+pub(crate) fn header_digesters(
+    headers: &HeaderMap,
+    layer: &str,
+) -> Result<Vec<(Digester, String)>> {
+    digest_headers(headers, None)?
+        .filter(|&value| value != layer)
+        .map(|value| Ok((Digester::new(value)?, value.into())))
+        .collect()
 }
 
 /// Given the optional digest header value and digest of the reference, returns the digest of the
@@ -172,6 +232,30 @@ fn calculate_and_validate(content: &[u8], parsed_digest: Digest) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_digests_are_checked_once_per_algorithm() {
+        let sha = sha256_digest(b"manifest");
+        let alt = format!("sha384:{}", hex::encode(sha2::Sha384::digest(b"manifest")));
+        let mut headers = HeaderMap::new();
+        for value in ["", &alt, &sha, &sha] {
+            headers.append(DOCKER_DIGEST_HEADER, value.parse().unwrap());
+        }
+        assert_eq!(
+            digest_headers(&headers, Some(&sha))
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [&alt, &sha]
+        );
+        assert_eq!(header_digesters(&headers, &sha).unwrap().len(), 1);
+        headers.append(
+            DOCKER_DIGEST_HEADER,
+            sha256_digest(b"other").parse().unwrap(),
+        );
+        assert!(digest_headers(&headers, None).is_err());
+        headers.insert(DOCKER_DIGEST_HEADER, "sha256:short".parse().unwrap());
+        assert!(digest_headers(&headers, None).is_err());
+    }
 
     #[test]
     fn test_validate_digest() {

@@ -34,23 +34,29 @@ pub(super) fn challenge<'a>(
     }
 }
 
-fn parse_challenge(requested: &Url, response: &Response) -> Option<Challenge> {
+pub(super) fn original_resource(requested: &Url, response: &Response) -> bool {
     // The transport follows redirects. Require evidence of the final origin
     // and resource before allowing a response to solicit credentials.
-    let EffectiveUrl(uri) = response.extensions().get()?;
-    let effective = Url::parse(&uri.to_string()).ok()?;
-    if effective.origin() != requested.origin()
-        || effective.path() != requested.path()
-        || effective
+    let Some(EffectiveUrl(uri)) = response.extensions().get() else {
+        return false;
+    };
+    let Ok(effective) = Url::parse(&uri.to_string()) else {
+        return false;
+    };
+    effective.origin() == requested.origin()
+        && effective.path() == requested.path()
+        && effective
             .query_pairs()
             .filter(|(k, _)| k == "ns")
-            .ne(requested.query_pairs().filter(|(k, _)| k == "ns"))
-        || !effective.username().is_empty()
-        || effective.password().is_some()
-    {
+            .eq(requested.query_pairs().filter(|(k, _)| k == "ns"))
+        && effective.username().is_empty()
+        && effective.password().is_none()
+}
+
+fn parse_challenge(requested: &Url, response: &Response) -> Option<Challenge> {
+    if !original_resource(requested, response) {
         return None;
     }
-
     let mut basic = None;
     for header in response.headers().get_all(WWW_AUTHENTICATE) {
         for parsed in ChallengeParser::new(header.to_str().ok()?) {

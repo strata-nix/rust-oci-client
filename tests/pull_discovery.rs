@@ -691,7 +691,7 @@ async fn non_cacheable_discovery_grant_authorizes_the_immediate_write() {
 
 #[tokio::test]
 async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_body() {
-    for monolithic in [true, false] {
+    for (monolithic, anonymous) in [(true, true), (false, true), (true, false), (false, false)] {
         let step = Arc::new(AtomicUsize::new(0));
         let count = step.clone();
         let client = Client::new_with_transport(
@@ -709,7 +709,13 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
                 };
                 let n = step.fetch_add(1, Ordering::Relaxed);
                 let per_upload = if monolithic { 5 } else { 7 };
-                let phase = if n == 0 { 0 } else { 1 + (n - 1) % per_upload };
+                let phase = if anonymous {
+                    1 + n % per_upload
+                } else if n == 0 {
+                    0
+                } else {
+                    1 + (n - 1) % per_upload
+                };
                 let response = match phase {
                     0 => {
                         assert_eq!(req.uri().path(), "/v2/");
@@ -722,6 +728,12 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
                     }
                     2 | 4 | 6 => {
                         assert_eq!(req.uri().path(), "/token");
+                        assert!(req
+                            .uri()
+                            .query()
+                            .unwrap()
+                            .contains("scope=repository%3Acache%3Apull%2Cpush"));
+                        assert_eq!(req.headers().contains_key(AUTHORIZATION), !anonymous);
                         Response::new(Body::from(format!(
                             r#"{{"token":"fixture-{n}","expires_in":0}}"#
                         )))
@@ -760,8 +772,9 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
                 std::future::ready(Ok::<_, Infallible>(response))
             }),
         );
+        let auth = if anonymous { ANON } else { credentials() };
         client
-            .store_auth_if_needed(image().resolve_registry(), &credentials())
+            .store_auth_if_needed(image().resolve_registry(), &auth)
             .await;
         for _ in 0..2 {
             let body = futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"blob content"))]);
@@ -772,7 +785,7 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
         }
         assert_eq!(
             count.load(Ordering::Relaxed),
-            if monolithic { 11 } else { 15 }
+            if monolithic { 10 } else { 14 } + usize::from(!anonymous)
         );
     }
 }
@@ -1110,4 +1123,145 @@ async fn transient_read_keeps_status_when_diagnostics_exceed_budget() {
         .unwrap_err();
     assert!(matches!(error, Error::ServerError { code: 503, .. }));
     assert!(error.to_string().len() < 8192);
+}
+
+#[tokio::test]
+async fn anonymous_manifest_starts_at_resource_and_reuses_push_grant() {
+    for ping_only in [false, true] {
+        let client = registry(move |step, req| {
+            match step {
+                0 => {
+                    assert_eq!(req.method(), Method::PUT);
+                    assert_eq!(req.uri(), MANIFEST);
+                    assert!(!req.headers().contains_key(AUTHORIZATION));
+                    if ping_only {
+                        return Response::builder()
+                            .status(401)
+                            .extension(EffectiveUrl(req.uri().clone()))
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    return challenge(MANIFEST, BEARER);
+                }
+                1 if ping_only => {
+                    assert_eq!(req.uri().path(), "/v2/");
+                    return challenge(&req.uri().to_string(), BEARER);
+                }
+                _ => {}
+            }
+            match step - usize::from(ping_only) {
+                1 => {
+                    assert_eq!(req.uri().path(), "/token");
+                    assert!(req
+                        .uri()
+                        .query()
+                        .unwrap()
+                        .contains("scope=repository%3Acache%3Apull%2Cpush"));
+                    Response::new(Body::from(r#"{"token":"publish","expires_in":60}"#))
+                }
+                2 | 3 => {
+                    assert_eq!(req.uri(), MANIFEST);
+                    assert_eq!(req.headers()[AUTHORIZATION], "Bearer publish");
+                    Response::builder()
+                        .status(201)
+                        .header("Location", MANIFEST)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+                _ => panic!("extra request"),
+            }
+        });
+        client
+            .store_auth_if_needed(image().resolve_registry(), &ANON)
+            .await;
+        for _ in 0..2 {
+            client
+                .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn anonymous_upload_and_manifest_need_no_discovery() {
+    let client = registry(|step, req| {
+        assert!(!req.headers().contains_key(AUTHORIZATION));
+        let status = match step {
+            0 => {
+                assert_eq!(req.method(), Method::POST);
+                assert_eq!(req.headers()["content-length"], "0");
+                202
+            }
+            1 | 2 => {
+                assert_eq!(req.method(), Method::PUT);
+                assert_eq!(req.uri() == MANIFEST, step == 2);
+                201
+            }
+            _ => panic!("extra request"),
+        };
+        Response::builder()
+            .status(status)
+            .header("Location", "/v2/cache/blobs/uploads/1")
+            .body(Body::empty())
+            .unwrap()
+    });
+    client
+        .store_auth_if_needed(image().resolve_registry(), &ANON)
+        .await;
+    client.push_blob(&image(), Vec::new(), BLOB).await.unwrap();
+    client
+        .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn anonymous_body_refusal_is_terminal() {
+    for monolithic in [true, false] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let client = Client::new_with_transport(
+            oci_client::client::ClientConfig {
+                use_monolithic_push: monolithic,
+                ..Default::default()
+            },
+            service_fn(move |req: transport::Request| {
+                let response = match seen.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        assert_eq!(req.method(), Method::POST);
+                        Response::builder()
+                            .status(202)
+                            .header("Location", "/v2/cache/blobs/uploads/1")
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                    1 => {
+                        assert_eq!(
+                            req.method(),
+                            if monolithic {
+                                Method::PUT
+                            } else {
+                                Method::PATCH
+                            }
+                        );
+                        challenge(&req.uri().to_string(), BEARER)
+                    }
+                    _ => panic!("unexpected request after body refusal"),
+                };
+                std::future::ready(Ok::<_, Infallible>(response))
+            }),
+        );
+        client
+            .store_auth_if_needed(image().resolve_registry(), &ANON)
+            .await;
+        let body = futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"blob content"))]);
+        assert!(matches!(
+            client
+                .push_blob_stream(&image(), body, BLOB, Some(12))
+                .await,
+            Err(Error::ServerError { code: 401, .. })
+        ));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
 }

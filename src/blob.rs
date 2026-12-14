@@ -44,7 +44,7 @@ pub(crate) struct VerifyingStream {
     stream: BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
     layer_digester: Digester,
     expected_layer_digest: String,
-    header_digester: Option<(Digester, String)>,
+    header_digesters: Vec<(Digester, String)>,
     /// `true` once the stream has returned its last item, either `None`
     /// or the digest-mismatch error that takes its place. A `Digester`
     /// resets itself when it finalizes, so finalizing a second time
@@ -59,13 +59,13 @@ impl VerifyingStream {
         stream: BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
         layer_digester: Digester,
         expected_layer_digest: String,
-        header_digester_and_digest: Option<(Digester, String)>,
+        header_digesters: impl IntoIterator<Item = (Digester, String)>,
     ) -> Self {
         Self {
             stream,
             layer_digester,
             expected_layer_digest,
-            header_digester: header_digester_and_digest,
+            header_digesters: header_digesters.into_iter().collect(),
             done: false,
         }
     }
@@ -85,7 +85,7 @@ impl Stream for VerifyingStream {
         match futures_util::ready!(this.stream.as_mut().poll_next(cx)) {
             Some(Ok(bytes)) => {
                 this.layer_digester.update(&bytes);
-                if let Some((digester, _)) = this.header_digester.as_mut() {
+                for (digester, _) in &mut this.header_digesters {
                     digester.update(&bytes);
                 }
                 Poll::Ready(Some(Ok(bytes)))
@@ -97,44 +97,26 @@ impl Stream for VerifyingStream {
                 // either `Digester`; mark the stream done before it
                 // runs, so a later poll cannot run it again.
                 this.done = true;
-                match this.header_digester.as_mut() {
-                    Some((digester, expected)) => {
-                        // Check the header digester and then the layer digester before returning
-                        let digest = digester.finalize();
-                        if digest != *expected {
-                            return Poll::Ready(Some(Err(std::io::Error::other(
-                                DigestError::VerificationError {
-                                    expected: expected.clone(),
-                                    actual: digest,
-                                },
-                            ))));
-                        }
-                        let digest = this.layer_digester.finalize();
-                        if digest == this.expected_layer_digest {
-                            Poll::Ready(None)
-                        } else {
-                            Poll::Ready(Some(Err(std::io::Error::other(
-                                DigestError::VerificationError {
-                                    expected: this.expected_layer_digest.clone(),
-                                    actual: digest,
-                                },
-                            ))))
-                        }
-                    }
-                    None => {
-                        let digest = this.layer_digester.finalize();
-                        if digest == this.expected_layer_digest {
-                            Poll::Ready(None)
-                        } else {
-                            Poll::Ready(Some(Err(std::io::Error::other(
-                                DigestError::VerificationError {
-                                    expected: this.expected_layer_digest.clone(),
-                                    actual: digest,
-                                },
-                            ))))
-                        }
+                for (digester, expected) in this
+                    .header_digesters
+                    .iter_mut()
+                    .map(|(d, e)| (d, &*e))
+                    .chain(std::iter::once((
+                        &mut this.layer_digester,
+                        &this.expected_layer_digest,
+                    )))
+                {
+                    let actual = digester.finalize();
+                    if actual != *expected {
+                        return Poll::Ready(Some(Err(std::io::Error::other(
+                            DigestError::VerificationError {
+                                expected: expected.clone(),
+                                actual,
+                            },
+                        ))));
                     }
                 }
+                Poll::Ready(None)
             }
         }
     }
