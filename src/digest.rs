@@ -72,17 +72,15 @@ pub(crate) enum Digester {
 
 impl Digester {
     pub fn new(digest: &str) -> Result<Self> {
-        let parsed_digest = Digest::new(digest)?;
+        Self::for_algorithm(Digest::new(digest)?.algorithm)
+    }
 
-        match parsed_digest.algorithm {
+    fn for_algorithm(algorithm: &str) -> Result<Self> {
+        match algorithm {
             "sha256" => Ok(Digester::Sha256(sha2::Sha256::new())),
             "sha384" => Ok(Digester::Sha384(sha2::Sha384::new())),
             "sha512" => Ok(Digester::Sha512(sha2::Sha512::new())),
-            // We already check this above when parsing, but just in case, we return the error as
-            // well here
-            _ => Err(DigestError::UnsupportedAlgorithm(
-                parsed_digest.algorithm.to_string(),
-            )),
+            other => Err(DigestError::UnsupportedAlgorithm(other.into())),
         }
     }
 
@@ -164,14 +162,75 @@ pub(crate) fn digest_headers<'a>(
     Ok(values.into_iter().flatten())
 }
 
-pub(crate) fn header_digesters(
-    headers: &HeaderMap,
-    layer: &str,
-) -> Result<Vec<(Digester, String)>> {
-    digest_headers(headers, None)?
-        .filter(|&value| value != layer)
-        .map(|value| Ok((Digester::new(value)?, value.into())))
-        .collect()
+/// Verify headers in wire order before the layer at EOF. A differing
+/// claim for the layer algorithm shares its hash, but still gets checked.
+pub(crate) struct BlobDigests {
+    layer: Digester,
+    expected: String,
+    headers: Vec<(Option<Digester>, String)>,
+}
+
+impl BlobDigests {
+    pub fn new(headers: &HeaderMap, layer: String) -> Result<Self> {
+        Self::from_claims(layer, digest_headers(headers, None)?)
+    }
+
+    pub(crate) fn from_claims<'a>(
+        expected: String,
+        claims: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self> {
+        let algorithm = Digest::new(&expected)?.algorithm;
+        let layer = Digester::for_algorithm(algorithm)?;
+        let mut headers = Vec::new();
+        for value in claims {
+            if value != expected {
+                let header_algorithm = Digest::new(value)?.algorithm;
+                let digester = (header_algorithm != algorithm)
+                    .then(|| Digester::for_algorithm(header_algorithm))
+                    .transpose()?;
+                headers.push((digester, value.to_owned()));
+            }
+        }
+        Ok(Self {
+            layer,
+            expected,
+            headers,
+        })
+    }
+
+    pub fn first_header(&self) -> Option<&str> {
+        self.headers.first().map(|(_, value)| value.as_str())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.layer.update(data);
+        for (digester, _) in &mut self.headers {
+            if let Some(digester) = digester {
+                digester.update(data);
+            }
+        }
+    }
+
+    pub fn verify(&mut self) -> Result<()> {
+        let layer = self.layer.finalize();
+        for (digester, expected) in &mut self.headers {
+            let digest = digester.as_mut().map(Digester::finalize);
+            let actual = digest.as_ref().unwrap_or(&layer);
+            if actual != expected {
+                return Err(DigestError::VerificationError {
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                });
+            }
+        }
+        if layer != self.expected {
+            return Err(DigestError::VerificationError {
+                expected: self.expected.clone(),
+                actual: layer,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Given the optional digest header value and digest of the reference, returns the digest of the
@@ -247,7 +306,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             [&alt, &sha]
         );
-        assert_eq!(header_digesters(&headers, &sha).unwrap().len(), 1);
+        let checks = BlobDigests::new(&headers, sha.clone()).unwrap();
+        assert_eq!(checks.headers.len(), 1);
+        assert!(checks.headers[0].0.is_some());
+        let mut checks = BlobDigests::new(&headers, sha256_digest(b"other")).unwrap();
+        assert_eq!(checks.headers.len(), 2);
+        assert!(checks.headers[1].0.is_none());
+        checks.update(b"manifest");
+        assert!(
+            matches!(checks.verify(), Err(DigestError::VerificationError { expected, actual })
+            if expected == sha256_digest(b"other") && actual == sha)
+        );
         headers.append(
             DOCKER_DIGEST_HEADER,
             sha256_digest(b"other").parse().unwrap(),

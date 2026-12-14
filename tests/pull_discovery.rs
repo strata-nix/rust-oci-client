@@ -81,6 +81,60 @@ async fn public_reads_skip_discovery_even_on_fresh_clients() {
 }
 
 #[tokio::test]
+async fn raw_manifest_can_prefer_verified_sha256_without_changing_canonical_digest() {
+    use sha2::Digest as _;
+    let sha = format!("sha256:{}", hex::encode(sha2::Sha256::digest("{}")));
+    let alt = format!("sha384:{}", hex::encode(sha2::Sha384::digest("{}")));
+    let other = format!("sha512:{}", hex::encode(sha2::Sha512::digest("{}")));
+    let pinned = image().clone_with_digest(sha.clone());
+    for (reference, headers, preferred) in [
+        (image(), vec![&alt, &other, &sha], &sha),
+        (image(), vec![&sha, &alt], &sha),
+        (pinned, vec![&other, &alt], &sha),
+        (image(), vec![&alt], &alt),
+    ] {
+        let canonical = headers[0].clone();
+        let headers: Vec<_> = headers.into_iter().cloned().collect();
+        let client = registry(move |step, req| {
+            assert!(step < 2);
+            assert_eq!(req.method(), Method::GET);
+            let mut response = Response::builder();
+            for value in &headers {
+                response = response.header("Docker-Content-Digest", value);
+            }
+            response.body(Body::from("{}")).unwrap()
+        });
+        let (_, digest) = client
+            .pull_manifest_raw_with_stored_auth(&reference, &[])
+            .await
+            .unwrap();
+        assert_eq!(digest, canonical);
+        let (_, digest) = client
+            .pull_manifest_raw_preferring_sha256(&reference, &[])
+            .await
+            .unwrap();
+        assert_eq!(&digest, preferred);
+    }
+
+    let client = registry(move |_, _| {
+        Response::builder()
+            .header("Docker-Content-Digest", &sha)
+            .header(
+                "Docker-Content-Digest",
+                format!("sha384:{}", "0".repeat(96)),
+            )
+            .body(Body::from("{}"))
+            .unwrap()
+    });
+    assert!(matches!(
+        client
+            .pull_manifest_raw_preferring_sha256(&image(), &[])
+            .await,
+        Err(Error::DigestError(DigestError::VerificationError { .. }))
+    ));
+}
+
+#[tokio::test]
 async fn ordinary_blob_verifies_the_descriptor_and_any_distinct_header() {
     const GOOD: &str = "blob content";
     const OTHER: &str = "other blob content";
@@ -123,6 +177,26 @@ async fn ordinary_blob_verifies_the_descriptor_and_any_distinct_header() {
         } else {
             result.unwrap();
         }
+
+        use futures_util::StreamExt;
+        let client = registry(move |_, _| {
+            Response::builder()
+                .header("Docker-Content-Digest", header)
+                .body(Body::from(body))
+                .unwrap()
+        });
+        let mut stream = client.pull_blob_stream(&image(), BLOB).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), body.as_bytes());
+        if let Some(wrong_digest) = wrong_digest {
+            let err = stream.next().await.unwrap().unwrap_err();
+            assert!(
+                matches!(err.get_ref().unwrap().downcast_ref::<DigestError>(),
+                Some(DigestError::VerificationError { expected, actual })
+                    if expected == header && actual == wrong_digest)
+            );
+        }
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
     }
 }
 

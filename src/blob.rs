@@ -4,8 +4,7 @@ use std::task::Poll;
 use futures_util::stream::{BoxStream, Stream};
 use futures_util::TryStreamExt;
 
-use crate::digest::Digester;
-use crate::errors::DigestError;
+use crate::digest::BlobDigests;
 
 /// Stream response of a blob with optional content length if available
 pub struct SizedStream {
@@ -42,9 +41,7 @@ pub enum BlobResponse {
 
 pub(crate) struct VerifyingStream {
     stream: BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
-    layer_digester: Digester,
-    expected_layer_digest: String,
-    header_digesters: Vec<(Digester, String)>,
+    digests: BlobDigests,
     /// `true` once the stream has returned its last item, either `None`
     /// or the digest-mismatch error that takes its place. A `Digester`
     /// resets itself when it finalizes, so finalizing a second time
@@ -57,15 +54,11 @@ pub(crate) struct VerifyingStream {
 impl VerifyingStream {
     pub fn new(
         stream: BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
-        layer_digester: Digester,
-        expected_layer_digest: String,
-        header_digesters: impl IntoIterator<Item = (Digester, String)>,
+        digests: BlobDigests,
     ) -> Self {
         Self {
             stream,
-            layer_digester,
-            expected_layer_digest,
-            header_digesters: header_digesters.into_iter().collect(),
+            digests,
             done: false,
         }
     }
@@ -84,37 +77,15 @@ impl Stream for VerifyingStream {
         }
         match futures_util::ready!(this.stream.as_mut().poll_next(cx)) {
             Some(Ok(bytes)) => {
-                this.layer_digester.update(&bytes);
-                for (digester, _) in &mut this.header_digesters {
-                    digester.update(&bytes);
-                }
+                this.digests.update(&bytes);
                 Poll::Ready(Some(Ok(bytes)))
             }
             Some(Err(e)) => Poll::Ready(Some(Err(e))),
             None => {
-                // Now that we've reached the end of the stream, verify
-                // the digest(s). This is the last poll that touches
-                // either `Digester`; mark the stream done before it
-                // runs, so a later poll cannot run it again.
+                // Finalization resets the hashes. Report a mismatch only once.
                 this.done = true;
-                for (digester, expected) in this
-                    .header_digesters
-                    .iter_mut()
-                    .map(|(d, e)| (d, &*e))
-                    .chain(std::iter::once((
-                        &mut this.layer_digester,
-                        &this.expected_layer_digest,
-                    )))
-                {
-                    let actual = digester.finalize();
-                    if actual != *expected {
-                        return Poll::Ready(Some(Err(std::io::Error::other(
-                            DigestError::VerificationError {
-                                expected: expected.clone(),
-                                actual,
-                            },
-                        ))));
-                    }
+                if let Err(error) = this.digests.verify() {
+                    return Poll::Ready(Some(Err(std::io::Error::other(error))));
                 }
                 Poll::Ready(None)
             }
@@ -131,6 +102,7 @@ impl futures_util::stream::FusedStream for VerifyingStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::DigestError;
 
     use bytes::Bytes;
     use futures_util::TryStreamExt;
@@ -145,9 +117,7 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            Digester::new(&correct_sha).unwrap(),
-            correct_sha.clone(),
-            None,
+            BlobDigests::from_claims(correct_sha.to_string(), None).unwrap(),
         );
         stream
             .try_collect::<Vec<_>>()
@@ -160,9 +130,7 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            Digester::new(incorrect_sha).unwrap(),
-            incorrect_sha.to_string(),
-            None,
+            BlobDigests::from_claims(incorrect_sha.to_string(), None).unwrap(),
         );
 
         let err = stream
@@ -186,12 +154,8 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            Digester::new(&correct_sha).unwrap(),
-            correct_sha.clone(),
-            Some((
-                Digester::new(&correct_header_sha).unwrap(),
-                correct_header_sha.clone(),
-            )),
+            BlobDigests::from_claims(correct_sha.to_string(), Some(correct_header_sha.as_str()))
+                .unwrap(),
         );
         stream
             .try_collect::<Vec<_>>()
@@ -204,12 +168,7 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            Digester::new(&correct_sha).unwrap(),
-            correct_sha.clone(),
-            Some((
-                Digester::new(incorrect_header_sha).unwrap(),
-                incorrect_header_sha.to_string(),
-            )),
+            BlobDigests::from_claims(correct_sha.to_string(), Some(incorrect_header_sha)).unwrap(),
         );
 
         let err = stream
@@ -243,9 +202,7 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            Digester::new(&correct_sha).unwrap(),
-            correct_sha,
-            None,
+            BlobDigests::from_claims(correct_sha.to_string(), None).unwrap(),
         );
 
         assert!(stream.next().await.unwrap().is_ok());
@@ -271,9 +228,7 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            Digester::new(incorrect_sha).unwrap(),
-            incorrect_sha.to_string(),
-            None,
+            BlobDigests::from_claims(incorrect_sha.to_string(), None).unwrap(),
         );
 
         assert!(stream.next().await.unwrap().is_ok());
@@ -312,9 +267,8 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            Digester::new(wrong_layer_sha).unwrap(),
-            wrong_layer_sha.to_string(),
-            Some((Digester::new(&header_sha).unwrap(), header_sha.clone())),
+            BlobDigests::from_claims(wrong_layer_sha.to_string(), Some(header_sha.as_str()))
+                .unwrap(),
         );
 
         let err = stream

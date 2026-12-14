@@ -29,7 +29,7 @@ use url::Url;
 pub use crate::blob::*;
 pub use crate::types::*;
 
-use crate::digest::{digest_headers, header_digesters, validate_digest, Digester};
+use crate::digest::{digest_headers, validate_digest, BlobDigests, Digester};
 use crate::errors::*;
 use crate::manifest::{
     ImageIndexEntry, OciImageIndex, OciImageManifest, OciManifest, Versioned,
@@ -1197,6 +1197,28 @@ impl Client {
         image: &Reference,
         accepted_media_types: &[&str],
     ) -> Result<(bytes::Bytes, String)> {
+        self.pull_raw_manifest(image, accepted_media_types, false)
+            .await
+    }
+
+    /// Like [Self::pull_manifest_raw_with_stored_auth], but return a verified
+    /// SHA-256 reference or header when available. Otherwise keep the canonical
+    /// digest. All advertised digests are still checked.
+    pub async fn pull_manifest_raw_preferring_sha256(
+        &self,
+        image: &Reference,
+        accepted_media_types: &[&str],
+    ) -> Result<(bytes::Bytes, String)> {
+        self.pull_raw_manifest(image, accepted_media_types, true)
+            .await
+    }
+
+    async fn pull_raw_manifest(
+        &self,
+        image: &Reference,
+        accepted_media_types: &[&str],
+        prefer_sha256: bool,
+    ) -> Result<(bytes::Bytes, String)> {
         let url = self.config.to_v2_manifest_url(image);
         debug!("Pulling image manifest from {}", url);
 
@@ -1213,13 +1235,20 @@ impl Client {
         let (parts, body) = res.into_parts();
         let mut headers = digest_headers(&parts.headers, image.digest())?;
         let body = transport::collect_metadata(body).await?;
-        let digest = validate_digest(&body, headers.next().map(str::to_owned), image.digest())?;
-        for value in headers {
-            if Some(value) != image.digest() {
-                validate_digest(&body, None, Some(value))?;
+        let mut digest = validate_digest(&body, headers.next().map(str::to_owned), image.digest())?;
+        if prefer_sha256 && !digest.starts_with("sha256:") {
+            if let Some(pin) = image.digest().filter(|d| d.starts_with("sha256:")) {
+                digest = pin.to_owned();
             }
         }
-
+        for value in headers {
+            if Some(value) != image.digest() {
+                let verified = validate_digest(&body, None, Some(value))?;
+                if prefer_sha256 && verified.starts_with("sha256:") {
+                    digest = verified;
+                }
+            }
+        }
         Ok((body, digest))
     }
 
@@ -1392,10 +1421,10 @@ impl Client {
         if !response.status().is_success() {
             return Err(response_error(response, &url).await);
         }
-        // The layer digest also verifies an identical Docker-Content-Digest header.
-        let layer_digest = layer.as_layer_descriptor().digest.to_string();
-        let mut extra = header_digesters(response.headers(), &layer_digest)?;
-        let mut layer_digester = Digester::new(&layer_digest)?;
+        let mut digests = BlobDigests::new(
+            response.headers(),
+            layer.as_layer_descriptor().digest.to_string(),
+        )?;
 
         let mut stream = response.into_body().into_data_stream();
 
@@ -1403,37 +1432,14 @@ impl Client {
 
         while let Some(bytes) = stream.next().await {
             let bytes = bytes.map_err(transport::into_oci_error)?;
-            for (digester, _) in &mut extra {
-                digester.update(&bytes);
-            }
-            layer_digester.update(&bytes);
+            digests.update(&bytes);
             out.write_all(&bytes).await?;
         }
 
         // Ensure all buffered writes are flushed before returning.
         out.flush().await?;
 
-        for (mut digester, expected) in extra {
-            let digest = digester.finalize();
-
-            if digest != expected {
-                return Err(DigestError::VerificationError {
-                    expected,
-                    actual: digest,
-                }
-                .into());
-            }
-        }
-
-        let digest = layer_digester.finalize();
-        if digest != layer_digest {
-            return Err(DigestError::VerificationError {
-                expected: layer_digest,
-                actual: digest,
-            }
-            .into());
-        }
-
+        digests.verify()?;
         Ok(())
     }
 
@@ -2405,21 +2411,14 @@ async fn stream_from_response(
         .size_hint()
         .exact()
         .or_else(|| content_length_header(headers));
-    let expected_layer_digest = layer.as_layer_descriptor().digest.to_string();
-    let layer_digester = Digester::new(&expected_layer_digest)?;
-    let extra = header_digesters(headers, &expected_layer_digest)?;
-    let header_digest = extra.first().map(|(_, digest)| digest.to_owned());
+    let digests = BlobDigests::new(headers, layer.as_layer_descriptor().digest.to_string())?;
+    let header_digest = digests.first_header().map(str::to_owned);
     let stream = response
         .into_body()
         .into_data_stream()
         .map_err(std::io::Error::other);
     let stream: BoxStream<'static, std::result::Result<bytes::Bytes, std::io::Error>> = if verify {
-        Box::pin(VerifyingStream::new(
-            Box::pin(stream),
-            layer_digester,
-            expected_layer_digest,
-            extra,
-        ))
+        Box::pin(VerifyingStream::new(Box::pin(stream), digests))
     } else {
         Box::pin(stream)
     };
