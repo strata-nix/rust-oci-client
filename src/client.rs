@@ -275,22 +275,29 @@ impl Client {
         }
     }
 
-    /// Send a bodyless manifest or blob read. Only its own 401 can trigger
-    /// a retry. Explicit auth and non-replayable writes retain their existing flow.
+    /// Send a bodyless manifest or blob read.
     async fn send_pull<'a>(
         &'a self,
         image: &Reference,
+        request: impl Fn() -> Result<RequestBuilderWrapper<'a>>,
+    ) -> Result<transport::Response> {
+        self.send_replayable(image, RegistryOperation::Pull, request)
+            .await
+    }
+
+    /// Only retry an explicit 401 on the original resource. Upload chunks,
+    /// completion requests and streaming bodies never pass through here.
+    async fn send_replayable<'a>(
+        &'a self,
+        image: &Reference,
+        op: RegistryOperation,
         request: impl Fn() -> Result<RequestBuilderWrapper<'a>>,
     ) -> Result<transport::Response> {
         let first = request()?;
         // Fetch owns the DNS and redirect policy on wasm. Keep its existing
         // authentication path rather than trusting an unverified realm.
         if cfg!(target_arch = "wasm32") {
-            return first
-                .apply_auth(image, RegistryOperation::Pull)
-                .await?
-                .send()
-                .await;
+            return first.apply_auth(image, op).await?.send().await;
         }
         if !first.targets_credential_registry(image)? {
             return first.send().await;
@@ -307,8 +314,15 @@ impl Client {
         if matches!(auth, RegistryAuth::Bearer(_)) {
             return first.apply_credentials(&auth)?.send().await;
         }
-        let op = RegistryOperation::Pull;
-        let cached = self.tokens.snapshot(image, op).await;
+        // Keep push discovery (including a typed refusal) for registries
+        // that challenge only the ping. A public ping grants nothing.
+        let mut cached = self.tokens.snapshot(image, op).await;
+        if op == RegistryOperation::Push && cached.is_none() {
+            if let Some(value) = self._auth(image, &auth, op).await? {
+                self.tokens.store(image, op, value).await;
+                cached = self.tokens.snapshot(image, op).await;
+            }
+        }
         let first = match &cached {
             Some(value) => first.apply_token(value.token.clone())?,
             None => first,
@@ -338,7 +352,7 @@ impl Client {
                 // challenge and replays its own resource request at most once.
                 let flight = self
                     .tokens
-                    .pull_flight(image, cached.as_ref(), &challenge)
+                    .grant_flight(image, op, cached.as_ref(), &challenge)
                     .await;
                 let grant = flight
                     .get_or_init(|| async {
@@ -352,7 +366,7 @@ impl Client {
                     .map_err(pull_auth::exchange_error)?;
                 let result = retry.apply_token(grant.token.clone())?.send().await?;
                 if result.status().is_success() {
-                    self.tokens.accept_pull(image, &flight, grant).await;
+                    self.tokens.accept_grant(image, op, &flight, grant).await;
                 }
                 Ok(result)
             }
@@ -1497,37 +1511,16 @@ impl Client {
     ///
     /// Returns URL with session UUID
     async fn begin_push_monolithical_session(&self, image: &Reference) -> Result<String> {
-        let url = &self.config.to_v2_blob_upload_url(image);
-        debug!(?url, "begin_push_monolithical_session");
-        let res = self
-            .request(Method::POST, url)?
-            .apply_auth(image, RegistryOperation::Push)
-            .await?
-            // We set "Content-Length" to 0 here even though the OCI Distribution
-            // spec does not strictly require that. In practice we have seen that
-            // certain registries require "Content-Length" to be present for all
-            // types of push sessions.
-            .header(CONTENT_LENGTH, 0)
-            .send()
-            .await?;
-
-        // OCI spec requires the status code be 202 Accepted to successfully begin the push process
-        self.extract_location_header(image, res, url, &StatusCode::ACCEPTED)
-            .await
+        self.begin_push_chunked_session(image).await
     }
 
-    /// Begins a session to push an image to registry as a series of chunks
-    ///
-    /// Returns URL with session UUID
+    /// Begin either kind of upload with an empty, replayable POST.
     pub(crate) async fn begin_push_chunked_session(&self, image: &Reference) -> Result<String> {
         let url = &self.config.to_v2_blob_upload_url(image);
-        debug!(?url, "begin_push_session");
         let res = self
-            .request(Method::POST, url)?
-            .apply_auth(image, RegistryOperation::Push)
-            .await?
-            .header(CONTENT_LENGTH, 0)
-            .send()
+            .send_replayable(image, RegistryOperation::Push, || {
+                Ok(self.request(Method::POST, url)?.header(CONTENT_LENGTH, 0))
+            })
             .await?;
 
         // OCI spec requires the status code be 202 Accepted to successfully begin the push process
@@ -1829,12 +1822,12 @@ impl Client {
         let manifest_hash = sha256_digest(&body);
 
         let res = self
-            .request(Method::PUT, &url)?
-            .apply_auth(image, RegistryOperation::Push)
-            .await?
-            .header(CONTENT_TYPE, content_type)
-            .body(body)
-            .send()
+            .send_replayable(image, RegistryOperation::Push, || {
+                Ok(self
+                    .request(Method::PUT, &url)?
+                    .header(CONTENT_TYPE, content_type.clone())
+                    .body(body.clone()))
+            })
             .await?;
 
         let response_headers = res.headers().clone();

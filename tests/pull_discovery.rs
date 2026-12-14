@@ -350,7 +350,7 @@ async fn token_refusal_does_not_become_a_cache_miss_or_anonymous_retry() {
     });
     assert!(
         matches!(client.pull_manifest_raw(&image(), &credentials(), &[]).await,
-        Err(Error::AuthenticationFailure { reason, .. }) if reason == "refused")
+        Err(Error::AuthenticationFailure { status: 403, reason }) if reason == "refused")
     );
 }
 
@@ -552,5 +552,109 @@ async fn explicit_registry_auth_accepts_basic_and_provider_service() {
                 .as_deref(),
             Some("fixture")
         );
+    }
+}
+
+#[tokio::test]
+async fn public_ping_and_restricted_repository_writes() {
+    let client = registry(|step, req| match step {
+        0 => {
+            assert_eq!(req.uri().path(), "/v2/");
+            Response::new(Body::empty())
+        }
+        1 => {
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.uri().path(), "/v2/cache/blobs/uploads/");
+            assert!(!req.headers().contains_key(AUTHORIZATION));
+            challenge(&req.uri().to_string(), BEARER)
+        }
+        2 => {
+            assert_eq!(req.headers()[AUTHORIZATION], BASIC);
+            assert!(req
+                .uri()
+                .query()
+                .unwrap()
+                .contains("scope=repository%3Acache%3Apull%2Cpush"));
+            Response::new(Body::from(r#"{"token":"publish"}"#))
+        }
+        3 => {
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.headers()[AUTHORIZATION], "Bearer publish");
+            Response::builder()
+                .status(202)
+                .header("Location", "/v2/cache/blobs/uploads/1")
+                .body(Body::empty())
+                .unwrap()
+        }
+        4 | 5 => {
+            assert_eq!(req.method(), Method::PUT);
+            assert_eq!(req.headers()[AUTHORIZATION], "Bearer publish");
+            if step == 5 {
+                assert_eq!(req.uri(), MANIFEST);
+            }
+            Response::builder()
+                .status(201)
+                .header("Location", "/v2/cache/result")
+                .body(Body::empty())
+                .unwrap()
+        }
+        _ => panic!("unexpected request"),
+    });
+    client
+        .store_auth_if_needed(image().resolve_registry(), &credentials())
+        .await;
+    client.push_blob(&image(), Vec::new(), BLOB).await.unwrap();
+    client
+        .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn manifest_only_write_answers_basic_once_after_public_ping() {
+    let client = registry(|step, req| match step {
+        0 => Response::new(Body::empty()),
+        1 => challenge(MANIFEST, r#"Basic realm="fixture""#),
+        2 => {
+            assert_eq!(req.headers()[AUTHORIZATION], BASIC);
+            assert_eq!(req.uri(), MANIFEST);
+            Response::builder()
+                .status(201)
+                .header("Location", MANIFEST)
+                .body(Body::empty())
+                .unwrap()
+        }
+        _ => panic!("unexpected request"),
+    });
+    client
+        .store_auth_if_needed(image().resolve_registry(), &credentials())
+        .await;
+    client
+        .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn discovery_refusal_preserves_status_without_displaying_the_body() {
+    for code in [401, 503] {
+        let client = registry(move |step, _| match step {
+            0 => challenge("https://registry.example/v2/", BEARER),
+            1 => Response::builder()
+                .status(code)
+                .body(Body::from("private fixture detail"))
+                .unwrap(),
+            _ => panic!("refused discovery must stop before publication"),
+        });
+        client
+            .store_auth_if_needed(image().resolve_registry(), &credentials())
+            .await;
+        let error = client
+            .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::AuthenticationFailure { status, .. } if status == code));
+        assert!(error.to_string().contains(&code.to_string()));
+        assert!(!error.to_string().contains("private fixture detail"));
     }
 }

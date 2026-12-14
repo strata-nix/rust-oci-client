@@ -162,14 +162,14 @@ impl TokenCacheValue {
     }
 }
 
-pub(crate) type PullFlight = OnceCell<Result<Arc<TokenCacheValue>, Arc<OciDistributionError>>>;
+pub(crate) type GrantFlight = OnceCell<Result<Arc<TokenCacheValue>, Arc<OciDistributionError>>>;
 
 #[derive(Default)]
 struct Slot {
     cached: Option<Arc<TokenCacheValue>>,
     // Only active requests own a flight. Cancellation or refusal never
     // leaves a failed future or a credential in the cache.
-    flights: Vec<(BearerChallenge, Weak<PullFlight>)>,
+    flights: Vec<(BearerChallenge, Weak<GrantFlight>)>,
 }
 
 impl Slot {
@@ -253,16 +253,15 @@ impl TokenCache {
         self.snapshot(reference, op).await.map(|v| v.token.clone())
     }
 
-    pub(crate) async fn pull_flight(
+    pub(crate) async fn grant_flight(
         &self,
         reference: &Reference,
+        op: RegistryOperation,
         rejected: Option<&Arc<TokenCacheValue>>,
         challenge: &BearerChallenge,
-    ) -> Arc<PullFlight> {
+    ) -> Arc<GrantFlight> {
         let mut tokens = self.tokens.write().await;
-        let slot = tokens
-            .entry(TokenCacheKey::new(reference, RegistryOperation::Pull))
-            .or_default();
+        let slot = tokens.entry(TokenCacheKey::new(reference, op)).or_default();
         if let Some(current) = slot.current() {
             if rejected.is_some_and(|old| Arc::ptr_eq(current, old)) {
                 slot.cached = None;
@@ -292,14 +291,15 @@ impl TokenCache {
         flight
     }
 
-    pub(crate) async fn accept_pull(
+    pub(crate) async fn accept_grant(
         &self,
         reference: &Reference,
-        flight: &Arc<PullFlight>,
+        op: RegistryOperation,
+        flight: &Arc<GrantFlight>,
         value: &Arc<TokenCacheValue>,
     ) {
         let mut tokens = self.tokens.write().await;
-        let key = TokenCacheKey::new(reference, RegistryOperation::Pull);
+        let key = TokenCacheKey::new(reference, op);
         let Some(slot) = tokens.get_mut(&key) else {
             return;
         };
