@@ -525,6 +525,7 @@ async fn custom_transport_receives_token_and_registry_requests() {
 
             let response = match target.as_str() {
                 "registry.example/v2/" => http::Response::builder()
+                    .extension(transport::EffectiveUrl(request.uri().clone()))
                     .status(StatusCode::UNAUTHORIZED)
                     .header(
                         "WWW-Authenticate",

@@ -49,6 +49,7 @@ enum Mode {
     /// `Location` is present, but `Docker-Content-Digest` disagrees with the body the server
     /// received.
     MismatchedDigest,
+    NoLocationMismatchedDigest,
 }
 
 async fn upload_manifest(State(mode): State<Mode>, body: Bytes) -> (StatusCode, HeaderMap) {
@@ -66,6 +67,9 @@ async fn upload_manifest(State(mode): State<Mode>, body: Bytes) -> (StatusCode, 
         }
         Mode::NoLocation => {
             // Intentionally no `Location` and no `Docker-Content-Digest` header.
+        }
+        Mode::NoLocationMismatchedDigest => {
+            headers.insert("Docker-Content-Digest", WRONG_DIGEST.parse().unwrap());
         }
         Mode::MismatchedDigest => {
             headers.insert(
@@ -137,21 +141,26 @@ async fn missing_location_falls_back_to_a_digest_based_url() {
 
 #[tokio::test]
 async fn mismatched_docker_content_digest_is_a_hard_error() {
-    let (address, client) = spawn(Mode::MismatchedDigest).await;
-    let reference: Reference = format!("{address}/{REPO}:{TAG}").parse().unwrap();
+    for mode in [Mode::MismatchedDigest, Mode::NoLocationMismatchedDigest] {
+        let (address, client) = spawn(mode).await;
+        let reference: Reference = format!("{address}/{REPO}:{TAG}").parse().unwrap();
 
-    let err = client
-        .push_manifest_raw(&reference, MANIFEST_BODY, MANIFEST_CONTENT_TYPE)
-        .await
-        .expect_err(
-            "a Docker-Content-Digest that disagrees with the local digest must be rejected",
-        );
+        let err = client
+            .push_manifest_raw(&reference, MANIFEST_BODY, MANIFEST_CONTENT_TYPE)
+            .await
+            .expect_err(
+                "a Docker-Content-Digest that disagrees with the local digest must be rejected",
+            );
 
-    match err {
-        OciDistributionError::DigestError(DigestError::VerificationError { expected, actual }) => {
-            assert_eq!(expected, sha256_digest(MANIFEST_BODY));
-            assert_eq!(actual, WRONG_DIGEST);
+        match err {
+            OciDistributionError::DigestError(DigestError::VerificationError {
+                expected,
+                actual,
+            }) => {
+                assert_eq!(expected, sha256_digest(MANIFEST_BODY));
+                assert_eq!(actual, WRONG_DIGEST);
+            }
+            other => panic!("expected a digest verification error, got {other:?}"),
         }
-        other => panic!("expected a digest verification error, got {other:?}"),
     }
 }

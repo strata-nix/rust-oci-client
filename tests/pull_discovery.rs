@@ -658,3 +658,151 @@ async fn discovery_refusal_preserves_status_without_displaying_the_body() {
         assert!(!error.to_string().contains("private fixture detail"));
     }
 }
+
+#[tokio::test]
+async fn non_cacheable_discovery_grant_authorizes_the_immediate_write() {
+    let client = registry(|step, req| match step % 3 {
+        0 => {
+            assert_eq!(req.uri().path(), "/v2/");
+            challenge("https://registry.example/v2/", BEARER)
+        }
+        1 => Response::new(Body::from(r#"{"token":"fixture","expires_in":0}"#)),
+        2 => {
+            assert_eq!(req.method(), Method::PUT);
+            assert_eq!(req.headers()[AUTHORIZATION], "Bearer fixture");
+            Response::builder()
+                .status(201)
+                .header("Location", MANIFEST)
+                .body(Body::empty())
+                .unwrap()
+        }
+        _ => panic!("unexpected write"),
+    });
+    client
+        .store_auth_if_needed(image().resolve_registry(), &credentials())
+        .await;
+    for _ in 0..2 {
+        client
+            .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_body() {
+    for monolithic in [true, false] {
+        let step = Arc::new(AtomicUsize::new(0));
+        let count = step.clone();
+        let client = Client::new_with_transport(
+            oci_client::client::ClientConfig {
+                use_monolithic_push: monolithic,
+                ..Default::default()
+            },
+            service_fn(move |req: transport::Request| {
+                let reply = |status| {
+                    Response::builder()
+                        .status(status)
+                        .header("Location", "/v2/cache/blobs/uploads/1")
+                        .body(Body::empty())
+                        .unwrap()
+                };
+                let response = match step.fetch_add(1, Ordering::Relaxed) {
+                    0 => Response::new(Body::empty()),
+                    1 => challenge(&req.uri().to_string(), BEARER),
+                    n @ (2 | 4 | 6) => {
+                        assert_eq!(req.uri().path(), "/token");
+                        Response::new(Body::from(format!(
+                            r#"{{"token":"fixture-{n}","expires_in":0}}"#
+                        )))
+                    }
+                    3 => {
+                        assert_eq!(req.headers()[AUTHORIZATION], "Bearer fixture-2");
+                        assert_eq!(req.method(), Method::POST);
+                        reply(202)
+                    }
+                    5 if !monolithic => {
+                        assert_eq!(req.headers()[AUTHORIZATION], "Bearer fixture-4");
+                        assert_eq!(req.method(), Method::PATCH);
+                        reply(202)
+                    }
+                    n @ (5 | 7) => {
+                        assert_eq!(
+                            req.headers()[AUTHORIZATION],
+                            format!("Bearer fixture-{}", n - 1)
+                        );
+                        assert_eq!(req.method(), Method::PUT);
+                        reply(201)
+                    }
+                    _ => panic!("unexpected operation"),
+                };
+                std::future::ready(Ok::<_, Infallible>(response))
+            }),
+        );
+        client
+            .store_auth_if_needed(image().resolve_registry(), &credentials())
+            .await;
+        let body = futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"blob content"))]);
+        client
+            .push_blob_stream(&image(), body, BLOB, Some(12))
+            .await
+            .unwrap();
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            if monolithic { 6 } else { 8 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn refusal_diagnostics_are_bounded_and_keep_status() {
+    for token in [false, true] {
+        let client = registry(move |step, _| match (step, token) {
+            (0, true) => challenge("https://registry.example/v2/", BEARER),
+            (0, false) => Response::new(Body::empty()),
+            (1, _) => Response::builder()
+                .status(503)
+                .body(Body::from("x".repeat(9000)))
+                .unwrap(),
+            _ => panic!("unexpected request"),
+        });
+        client
+            .store_auth_if_needed(image().resolve_registry(), &credentials())
+            .await;
+        let err = client
+            .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+            .await
+            .unwrap_err();
+        match err {
+            Error::AuthenticationFailure {
+                status: 503,
+                reason,
+            } if token => assert!(reason.len() < 100),
+            Error::ServerError {
+                code: 503, message, ..
+            } if !token => assert!(message.len() < 100),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_token_document_stops_before_publication() {
+    let client = registry(|step, _| match step {
+        0 => challenge("https://registry.example/v2/", BEARER),
+        1 => Response::new(Body::from(format!(
+            r#"{{"token":"fixture","extra":"{}"}}"#,
+            "x".repeat(1024 * 1024)
+        ))),
+        _ => panic!("oversized response must stop the exchange"),
+    });
+    client
+        .store_auth_if_needed(image().resolve_registry(), &credentials())
+        .await;
+    assert!(matches!(
+        client
+            .push_manifest_raw(&image(), "{}", "application/json".parse().unwrap())
+            .await,
+        Err(Error::TransportError(_))
+    ));
+}

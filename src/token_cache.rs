@@ -105,7 +105,7 @@ impl TokenCacheKey {
 pub(crate) struct TokenCacheValue {
     pub(crate) token: RegistryTokenType,
     expiration: u64,
-    challenge: Option<BearerChallenge>,
+    pub(crate) challenge: Option<BearerChallenge>,
 }
 
 impl TokenCacheValue {
@@ -216,20 +216,22 @@ impl TokenCache {
         reference: &Reference,
         op: RegistryOperation,
         value: TokenCacheValue,
-    ) {
+    ) -> Arc<TokenCacheValue> {
+        let value = Arc::new(value);
         let mut tokens = self.tokens.write().await;
         let key = TokenCacheKey::new(reference, op);
         if now_epoch_secs() < value.expiration {
             tokens.insert(
                 key,
                 Slot {
-                    cached: Some(Arc::new(value)),
+                    cached: Some(value.clone()),
                     ..Default::default()
                 },
             );
         } else {
             tokens.remove(&key);
         }
+        value
     }
 
     pub(crate) async fn snapshot(

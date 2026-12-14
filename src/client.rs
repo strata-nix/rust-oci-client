@@ -283,6 +283,7 @@ impl Client {
     ) -> Result<transport::Response> {
         self.send_replayable(image, RegistryOperation::Pull, request)
             .await
+            .map(|(response, _)| response)
     }
 
     /// Only retry an explicit 401 on the original resource. Upload chunks,
@@ -292,15 +293,15 @@ impl Client {
         image: &Reference,
         op: RegistryOperation,
         request: impl Fn() -> Result<RequestBuilderWrapper<'a>>,
-    ) -> Result<transport::Response> {
+    ) -> Result<(transport::Response, Option<BearerChallenge>)> {
         let first = request()?;
         // Fetch owns the DNS and redirect policy on wasm. Keep its existing
         // authentication path rather than trusting an unverified realm.
         if cfg!(target_arch = "wasm32") {
-            return first.apply_auth(image, op).await?.send().await;
+            return Ok((first.apply_auth(image, op).await?.send().await?, None));
         }
         if !first.targets_credential_registry(image)? {
-            return first.send().await;
+            return Ok((first.send().await?, None));
         }
         let auth = self
             .auth_store
@@ -309,18 +310,18 @@ impl Client {
             .get(image.resolve_registry())
             .cloned();
         let Some(auth) = auth else {
-            return first.send().await;
+            return Ok((first.send().await?, None));
         };
         if matches!(auth, RegistryAuth::Bearer(_)) {
-            return first.apply_credentials(&auth)?.send().await;
+            return Ok((first.apply_credentials(&auth)?.send().await?, None));
         }
         // Keep push discovery (including a typed refusal) for registries
         // that challenge only the ping. A public ping grants nothing.
         let mut cached = self.tokens.snapshot(image, op).await;
         if op == RegistryOperation::Push && cached.is_none() {
             if let Some(value) = self._auth(image, &auth, op).await? {
-                self.tokens.store(image, op, value).await;
-                cached = self.tokens.snapshot(image, op).await;
+                // Cache eligibility only governs subsequent requests.
+                cached = Some(self.tokens.store(image, op, value).await);
             }
         }
         let first = match &cached {
@@ -329,14 +330,14 @@ impl Client {
         };
         let response = first.send().await?;
         if response.status() != StatusCode::UNAUTHORIZED {
-            return Ok(response);
+            return Ok((response, cached.and_then(|v| v.challenge.clone())));
         }
 
         let retry = request()?;
         match pull_auth::challenge(&retry.url, &response).await? {
             Some(pull_auth::Challenge::Basic) if cached.is_none() => {
                 let RegistryAuth::Basic(user, password) = auth else {
-                    return Ok(response);
+                    return Ok((response, None));
                 };
                 drop(response);
                 let token = RegistryTokenType::Basic(user, password);
@@ -344,7 +345,7 @@ impl Client {
                 if result.status().is_success() {
                     self.tokens.insert(image, op, token).await;
                 }
-                Ok(result)
+                Ok((result, None))
             }
             Some(pull_auth::Challenge::Bearer(challenge)) => {
                 drop(response);
@@ -368,9 +369,9 @@ impl Client {
                 if result.status().is_success() {
                     self.tokens.accept_grant(image, op, &flight, grant).await;
                 }
-                Ok(result)
+                Ok((result, grant.challenge.clone()))
             }
-            _ => Ok(response),
+            _ => Ok((response, None)),
         }
     }
 
@@ -401,7 +402,7 @@ impl Client {
         let res = request.apply_auth(image, op).await?.send().await?;
         let status = res.status();
         let effective_url = response_url(&res, &url);
-        let body = transport::collect(res.into_body()).await?;
+        let body = transport::collect_metadata(res.into_body()).await?;
 
         validate_registry_response(status, &body, &effective_url)?;
 
@@ -469,7 +470,7 @@ impl Client {
             StatusCode::NOT_FOUND => Ok(false),
             status => {
                 let effective_url = response_url(&res, &url);
-                let body = transport::collect(res.into_body()).await?;
+                let body = transport::collect_metadata(res.into_body()).await?;
                 Err(registry_error(status, &body, &effective_url))
             }
         }
@@ -586,8 +587,8 @@ impl Client {
         blob_data: impl Into<bytes::Bytes>,
         blob_digest: &str,
     ) -> Result<String> {
-        let location = self.begin_push_monolithical_session(image).await?;
-        self.push_monolithically(&location, image, blob_data, blob_digest)
+        let (location, challenge) = self.begin_upload(image).await?;
+        self.push_monolithically(&location, challenge.as_ref(), image, blob_data, blob_digest)
             .await
     }
 
@@ -600,16 +601,18 @@ impl Client {
         blob_data: impl Into<bytes::Bytes>,
         blob_digest: &str,
     ) -> Result<String> {
-        let mut location = self.begin_push_chunked_session(image).await?;
+        let (mut location, challenge) = self.begin_upload(image).await?;
         let mut start: usize = 0;
 
         let mut blob_data: bytes::Bytes = blob_data.into();
         while !blob_data.is_empty() {
             let chunk_size = self.push_chunk_size.min(blob_data.len());
             let chunk = blob_data.split_to(chunk_size);
-            (location, start) = self.push_chunk(&location, image, chunk, start).await?;
+            (location, start) = self
+                .push_chunk(&location, challenge.as_ref(), image, chunk, start)
+                .await?;
         }
-        self.end_push_chunked_session(&location, image, blob_digest)
+        self.end_push_chunked_session(&location, challenge.as_ref(), image, blob_digest)
             .await
     }
 
@@ -670,17 +673,30 @@ impl Client {
         mode: PushMode,
     ) -> Result<String> {
         if let PushMode::Monolithic { size } = mode {
-            let location = self.begin_push_monolithical_session(image).await?;
+            let (location, challenge) = self.begin_upload(image).await?;
             return self
-                .push_stream_monolithically(&location, image, blob_data_stream, size, blob_digest)
+                .push_stream_monolithically(
+                    &location,
+                    challenge.as_ref(),
+                    image,
+                    blob_data_stream,
+                    size,
+                    blob_digest,
+                )
                 .await;
         }
 
-        let location = self.begin_push_chunked_session(image).await?;
+        let (location, challenge) = self.begin_upload(image).await?;
         let (location, _size) = self
-            .push_stream_chunks(location, image, blob_data_stream, |_| {})
+            .push_stream_chunks(
+                location,
+                challenge.as_ref(),
+                image,
+                blob_data_stream,
+                |_| {},
+            )
             .await?;
-        self.end_push_chunked_session(&location, image, blob_digest)
+        self.end_push_chunked_session(&location, challenge.as_ref(), image, blob_digest)
             .await
     }
 
@@ -708,13 +724,17 @@ impl Client {
             );
         }
 
-        let location = self.begin_push_chunked_session(image).await?;
+        let (location, challenge) = self.begin_upload(image).await?;
 
         let mut digester = Digester::Sha256(sha2::Sha256::new());
         let (location, size) = self
-            .push_stream_chunks(location, image, blob_data_stream, |chunk| {
-                digester.update(chunk)
-            })
+            .push_stream_chunks(
+                location,
+                challenge.as_ref(),
+                image,
+                blob_data_stream,
+                |chunk| digester.update(chunk),
+            )
             .await?;
 
         if size == 0 {
@@ -723,7 +743,7 @@ impl Client {
 
         let blob_digest = digester.finalize();
         let location = self
-            .end_push_chunked_session(&location, image, &blob_digest)
+            .end_push_chunked_session(&location, challenge.as_ref(), image, &blob_digest)
             .await?;
 
         Ok(PushBlobStreamChunkedResponse {
@@ -840,21 +860,29 @@ impl Client {
 
         match auth_res.status() {
             StatusCode::OK => {
-                let text = response_text(auth_res).await?;
+                let bytes = transport::collect_limited(auth_res.into_body(), TOKEN_BYTES).await?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    OciDistributionError::RegistryTokenDecodeError("invalid UTF-8".into())
+                })?;
                 debug!("Received response from auth request");
-                let token: RegistryToken = serde_json::from_str(&text)
-                    .map_err(|e| OciDistributionError::RegistryTokenDecodeError(e.to_string()))?;
+                let token: RegistryToken = serde_json::from_str(text).map_err(|e| {
+                    OciDistributionError::RegistryTokenDecodeError(format!(
+                        "invalid token at line {} column {}",
+                        e.line(),
+                        e.column()
+                    ))
+                })?;
                 debug!("Successfully authorized for image '{:?}'", image);
                 Ok(TokenCacheValue::grant(
                     token,
                     self.tokens.default_expiration_secs,
-                    &text,
+                    text,
                     started,
                     challenge,
                 ))
             }
             status => {
-                let reason = response_text(auth_res).await?;
+                let reason = response_diagnostic(auth_res).await;
                 debug!(%status, "Token request failed");
                 Err(OciDistributionError::AuthenticationFailure {
                     status: status.as_u16(),
@@ -893,7 +921,7 @@ impl Client {
         if let Some(digest) = digest_header_value(res.headers().clone())? {
             let status = res.status();
             let effective_url = response_url(&res, &url);
-            let body = transport::collect(res.into_body()).await?;
+            let body = transport::collect_metadata(res.into_body()).await?;
             validate_registry_response(status, &body, &effective_url)?;
 
             // If the reference has a digest and the digest header has a matching algorithm, compare
@@ -926,7 +954,7 @@ impl Client {
             trace!(headers = ?res.headers(), "Got Headers");
             let headers = res.headers().clone();
             let effective_url = response_url(&res, &url);
-            let body = transport::collect(res.into_body()).await?;
+            let body = transport::collect_metadata(res.into_body()).await?;
             validate_registry_response(status, &body, &effective_url)?;
 
             validate_digest(&body, digest_header_value(headers)?, image.digest())
@@ -1424,7 +1452,7 @@ impl Client {
             )),
             _ => {
                 let effective_url = response_url(&response, &url);
-                let body = transport::collect(response.into_body()).await?;
+                let body = transport::collect_metadata(response.into_body()).await?;
                 Err(registry_error(status, &body, &effective_url))
             }
         }
@@ -1507,25 +1535,23 @@ impl Client {
         .await
     }
 
-    /// Begins a session to push an image to registry in a monolithical way
-    ///
-    /// Returns URL with session UUID
-    async fn begin_push_monolithical_session(&self, image: &Reference) -> Result<String> {
-        self.begin_push_chunked_session(image).await
-    }
-
     /// Begin either kind of upload with an empty, replayable POST.
-    pub(crate) async fn begin_push_chunked_session(&self, image: &Reference) -> Result<String> {
+    pub(crate) async fn begin_upload(
+        &self,
+        image: &Reference,
+    ) -> Result<(String, Option<BearerChallenge>)> {
         let url = &self.config.to_v2_blob_upload_url(image);
-        let res = self
+        let (res, challenge) = self
             .send_replayable(image, RegistryOperation::Push, || {
                 Ok(self.request(Method::POST, url)?.header(CONTENT_LENGTH, 0))
             })
             .await?;
 
         // OCI spec requires the status code be 202 Accepted to successfully begin the push process
-        self.extract_location_header(image, res, url, &StatusCode::ACCEPTED)
-            .await
+        let location = self
+            .extract_location_header(image, res, url, &StatusCode::ACCEPTED)
+            .await?;
+        Ok((location, challenge))
     }
 
     /// Closes the chunked push session
@@ -1534,6 +1560,7 @@ impl Client {
     pub(crate) async fn end_push_chunked_session(
         &self,
         location: &str,
+        challenge: Option<&BearerChallenge>,
         image: &Reference,
         digest: &str,
     ) -> Result<String> {
@@ -1541,7 +1568,7 @@ impl Client {
             .map_err(|e| OciDistributionError::GenericError(Some(e.to_string())))?;
         let res = self
             .request(Method::PUT, &url)?
-            .apply_auth(image, RegistryOperation::Push)
+            .apply_upload_auth(image, challenge)
             .await?
             .header(CONTENT_LENGTH, 0)
             .send()
@@ -1556,6 +1583,7 @@ impl Client {
     async fn push_stream_monolithically(
         &self,
         location: &str,
+        challenge: Option<&BearerChallenge>,
         image: &Reference,
         layer: impl Stream<Item = Result<bytes::Bytes>> + Send + 'static,
         size: u64,
@@ -1569,7 +1597,7 @@ impl Client {
         debug!(size, location = ?url, "Pushing monolithically");
         let res = self
             .request(Method::PUT, &url)?
-            .apply_auth(image, RegistryOperation::Push)
+            .apply_upload_auth(image, challenge)
             .await?
             .header(CONTENT_LENGTH, size)
             .header(CONTENT_TYPE, "application/octet-stream")
@@ -1588,6 +1616,7 @@ impl Client {
     async fn push_monolithically(
         &self,
         location: &str,
+        challenge: Option<&BearerChallenge>,
         image: &Reference,
         layer: impl Into<bytes::Bytes>,
         blob_digest: &str,
@@ -1605,7 +1634,7 @@ impl Client {
 
         let res = self
             .request(Method::PUT, &url)?
-            .apply_auth(image, RegistryOperation::Push)
+            .apply_upload_auth(image, challenge)
             .await?
             .header(CONTENT_LENGTH, layer.len())
             .header(CONTENT_TYPE, "application/octet-stream")
@@ -1625,6 +1654,7 @@ impl Client {
     pub(crate) async fn push_chunk(
         &self,
         location: &str,
+        challenge: Option<&BearerChallenge>,
         image: &Reference,
         blob_chunk: bytes::Bytes,
         range_start: usize,
@@ -1648,7 +1678,7 @@ impl Client {
 
         let res = self
             .request(Method::PATCH, location)?
-            .apply_auth(image, RegistryOperation::Push)
+            .apply_upload_auth(image, challenge)
             .await?
             .header(CONTENT_RANGE, content_range)
             .header(CONTENT_LENGTH, chunk_size)
@@ -1682,6 +1712,7 @@ impl Client {
     async fn push_stream_chunks(
         &self,
         location: String,
+        challenge: Option<&BearerChallenge>,
         image: &Reference,
         blob_data_stream: impl Stream<Item = Result<bytes::Bytes>> + Send + 'static,
         mut on_chunk: impl FnMut(&bytes::Bytes),
@@ -1715,7 +1746,7 @@ impl Client {
                 size += chunk.len() as u64;
                 on_chunk(&chunk);
                 (location, range_start) = self
-                    .push_chunk(&location, image, chunk, range_start)
+                    .push_chunk(&location, challenge, image, chunk, range_start)
                     .await?;
             }
 
@@ -1727,7 +1758,7 @@ impl Client {
                 size += chunk.len() as u64;
                 on_chunk(&chunk);
                 (location, range_start) = self
-                    .push_chunk(&location, image, chunk, range_start)
+                    .push_chunk(&location, challenge, image, chunk, range_start)
                     .await?;
             }
             if !blob_data.is_empty() {
@@ -1740,7 +1771,7 @@ impl Client {
             size += chunk.len() as u64;
             on_chunk(&chunk);
             (location, _) = self
-                .push_chunk(&location, image, chunk, range_start)
+                .push_chunk(&location, challenge, image, chunk, range_start)
                 .await?;
         }
 
@@ -1821,7 +1852,7 @@ impl Client {
         // See below for more details.
         let manifest_hash = sha256_digest(&body);
 
-        let res = self
+        let (res, _) = self
             .send_replayable(image, RegistryOperation::Push, || {
                 Ok(self
                     .request(Method::PUT, &url)?
@@ -1830,8 +1861,23 @@ impl Client {
             })
             .await?;
 
-        let response_headers = res.headers().clone();
-
+        if res.status() == StatusCode::CREATED {
+            // The registry MAY return `Docker-Content-Digest` alongside the
+            // Location header. When it does, the spec requires it to equal the
+            // client-provided digest. A mismatch means the registry stored
+            // something other than the bytes we sent, so treat it as a hard
+            // error rather than silently trusting our own digest.
+            if let Some(header_digest) = digest_header_value(res.headers().clone())? {
+                if header_digest != manifest_hash {
+                    return Err(OciDistributionError::DigestError(
+                        DigestError::VerificationError {
+                            expected: manifest_hash,
+                            actual: header_digest,
+                        },
+                    ));
+                }
+            }
+        }
         let ret = self
             .extract_location_header(image, res, &url, &StatusCode::CREATED)
             .await;
@@ -1858,22 +1904,6 @@ impl Client {
         }
 
         let url = ret?;
-
-        // The registry MAY return `Docker-Content-Digest` alongside the
-        // Location header. When it does, the spec requires it to equal the
-        // client-provided digest. A mismatch means the registry stored
-        // something other than the bytes we sent, so treat it as a hard
-        // error rather than silently trusting our own digest.
-        if let Some(header_digest) = digest_header_value(response_headers)? {
-            if header_digest != manifest_hash {
-                return Err(OciDistributionError::DigestError(
-                    DigestError::VerificationError {
-                        expected: manifest_hash,
-                        actual: header_digest,
-                    },
-                ));
-            }
-        }
 
         Ok(ManifestPushResponse {
             url,
@@ -1934,7 +1964,7 @@ impl Client {
             .get(OCI_FILTERS_APPLIED_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body = transport::collect(res.into_body()).await?;
+        let body = transport::collect_metadata(res.into_body()).await?;
 
         // Per the OCI Distribution Spec, a 404 on the native referrers endpoint means the
         // registry does not support it; fall back to the referrers tag schema.
@@ -2072,7 +2102,7 @@ impl Client {
         let res = request.apply_auth(image, op).await?.send().await?;
         let status = res.status();
         let effective_url = response_url(&res, &url);
-        let body = transport::collect(res.into_body()).await?;
+        let body = transport::collect_metadata(res.into_body()).await?;
 
         validate_registry_response(status, &body, &effective_url)?;
 
@@ -2109,7 +2139,7 @@ impl Client {
         } else {
             let code = res.status().as_u16();
             let effective_url = response_url(&res, url);
-            let message = response_text(res).await?;
+            let message = response_diagnostic(res).await;
             Err(OciDistributionError::ServerError {
                 url: effective_url,
                 code,
@@ -2179,10 +2209,17 @@ pub(crate) fn validate_registry_response(status: StatusCode, body: &[u8], url: &
     }
 }
 
-/// Reads the body of a response as text.
-async fn response_text(response: transport::Response) -> Result<String> {
-    let body = transport::collect(response.into_body()).await?;
-    Ok(String::from_utf8_lossy(&body).into_owned())
+// Token responses are small JSON documents. Refusals are copied to all
+// exchange waiters, so keep diagnostics much smaller and retain the status
+// even if the response body is unavailable or exceeds the budget.
+const TOKEN_BYTES: usize = 1024 * 1024;
+const DIAGNOSTIC_BYTES: usize = 8 * 1024;
+
+async fn response_diagnostic(response: transport::Response) -> String {
+    match transport::collect_limited(response.into_body(), DIAGNOSTIC_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => "response body unavailable or too large".into(),
+    }
 }
 
 /// Returns the URL that produced `response`.
@@ -2248,7 +2285,7 @@ async fn stream_from_response(
         .exact()
         .or_else(|| content_length_header(&headers));
     if !status.is_success() {
-        let body = transport::collect(response.into_body()).await?;
+        let body = transport::collect_metadata(response.into_body()).await?;
         return Err(registry_error(status, &body, &effective_url));
     }
     let stream = response
@@ -2400,6 +2437,42 @@ impl<'a> RequestBuilderWrapper<'a> {
             return Ok(self);
         };
         self.apply_token(token)
+    }
+
+    // Keep the validated challenge local to this upload. If the POST's
+    // grant was not cacheable (or expired), acquire a fresh one before
+    // sending the next body. Never replay a PATCH or streaming PUT.
+    async fn apply_upload_auth(
+        self,
+        image: &Reference,
+        challenge: Option<&BearerChallenge>,
+    ) -> Result<Self> {
+        let Some(challenge) = challenge else {
+            return self.apply_auth(image, RegistryOperation::Push).await;
+        };
+        if !self.targets_credential_registry(image)? {
+            return Ok(self);
+        }
+        let op = RegistryOperation::Push;
+        if let Some(token) = self.client.tokens.get(image, op).await {
+            return self.apply_token(token);
+        }
+        let auth = self
+            .client
+            .auth_store
+            .read()
+            .await
+            .get(image.resolve_registry())
+            .cloned()
+            .ok_or_else(|| OciDistributionError::UnauthorizedError {
+                url: self.url.to_string(),
+            })?;
+        let value = self
+            .client
+            .exchange_bearer(image, &auth, op, challenge.clone())
+            .await?;
+        let grant = self.client.tokens.store(image, op, value).await;
+        self.apply_token(grant.token.clone())
     }
 
     fn apply_token(self, token: RegistryTokenType) -> Result<Self> {
@@ -3587,8 +3660,11 @@ mod test {
             image: &Reference,
         ) -> crate::errors::Result<String> {
             let image = image.clone();
-            dispatch!(self, |c| c.begin_push_chunked_session(&image), |b| b
-                .begin_push_chunked_session(&image))
+            dispatch!(
+                self,
+                |c| async { c.begin_upload(&image).await.map(|(url, _)| url) },
+                |b| b.begin_push_chunked_session(&image)
+            )
         }
 
         async fn push_chunk(
@@ -3601,7 +3677,13 @@ mod test {
             let (location, image) = (location.to_string(), image.clone());
             dispatch!(
                 self,
-                |c| c.push_chunk(&location, &image, Bytes::from(data.clone()), start_byte),
+                |c| c.push_chunk(
+                    &location,
+                    None,
+                    &image,
+                    Bytes::from(data.clone()),
+                    start_byte
+                ),
                 |b| b.push_chunk(&location, &image, data, start_byte)
             )
         }
@@ -3616,7 +3698,7 @@ mod test {
                 (location.to_string(), image.clone(), digest.to_string());
             dispatch!(
                 self,
-                |c| c.end_push_chunked_session(&location, &image, &digest),
+                |c| c.end_push_chunked_session(&location, None, &image, &digest),
                 |b| b.end_push_chunked_session(&location, &image, &digest)
             )
         }

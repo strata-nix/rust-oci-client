@@ -741,7 +741,7 @@ impl Client {
 
     pub(crate) fn begin_push_chunked_session(&self, image: &Reference) -> Result<String> {
         let (image, inner) = (image.clone(), self.inner.clone());
-        self.block_on(async move { inner.begin_push_chunked_session(&image).await })
+        self.block_on(async move { inner.begin_upload(&image).await.map(|(url, _)| url) })
     }
 
     pub(crate) fn push_chunk(
@@ -757,7 +757,11 @@ impl Client {
             data.into(),
             self.inner.clone(),
         );
-        self.block_on(async move { inner.push_chunk(&location, &image, data, start_byte).await })
+        self.block_on(async move {
+            inner
+                .push_chunk(&location, None, &image, data, start_byte)
+                .await
+        })
     }
 
     pub(crate) fn end_push_chunked_session(
@@ -774,7 +778,7 @@ impl Client {
         );
         self.block_on(async move {
             inner
-                .end_push_chunked_session(&location, &image, &digest)
+                .end_push_chunked_session(&location, None, &image, &digest)
                 .await
         })
     }

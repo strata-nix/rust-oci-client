@@ -299,7 +299,8 @@ where
     ))
 }
 
-/// Reads all the bytes of a body into memory.
+/// Collect a small request in transport tests.
+#[cfg(test)]
 pub(crate) async fn collect(body: Body) -> Result<Bytes, OciDistributionError> {
     Ok(body.collect().await.map_err(into_oci_error)?.to_bytes())
 }
@@ -312,7 +313,10 @@ pub(crate) async fn collect_metadata(body: Body) -> Result<Bytes, OciDistributio
     collect_limited(body, MAX_METADATA_BYTES).await
 }
 
-async fn collect_limited(body: Body, limit: usize) -> Result<Bytes, OciDistributionError> {
+pub(crate) async fn collect_limited(
+    body: Body,
+    limit: usize,
+) -> Result<Bytes, OciDistributionError> {
     Ok(http_body_util::Limited::new(body, limit)
         .collect()
         .await
