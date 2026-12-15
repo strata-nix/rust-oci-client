@@ -7,6 +7,7 @@ use oci_spec::distribution::Reference;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, RwLock};
 use tracing::{debug, warn};
@@ -108,6 +109,10 @@ pub(crate) struct TokenCacheValue {
     pub(crate) token: RegistryTokenType,
     expiration: u64,
     pub(crate) challenge: Option<BearerChallenge>,
+    // Reactive grants start without cross-method upload evidence. A shared
+    // flight can be accepted first by a manifest, then by an upload.
+    upload_compatible: AtomicBool,
+    withdrawn: AtomicBool,
 }
 
 impl TokenCacheValue {
@@ -123,6 +128,8 @@ impl TokenCacheValue {
             token,
             expiration,
             challenge: None,
+            upload_compatible: AtomicBool::new(false),
+            withdrawn: AtomicBool::new(false),
         }
     }
 
@@ -155,6 +162,8 @@ impl TokenCacheValue {
             token: RegistryTokenType::Bearer(token),
             expiration,
             challenge: Some(challenge),
+            upload_compatible: AtomicBool::new(false),
+            withdrawn: AtomicBool::new(false),
         };
         if response.expires_in.is_some() || response.issued_at.is_some() {
             let hints = response
@@ -181,6 +190,18 @@ impl TokenCacheValue {
             };
         }
         Ok(value)
+    }
+
+    pub(crate) fn allow_upload(&self) {
+        self.upload_compatible.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn upload_compatible(&self) -> bool {
+        self.upload_compatible.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn reusable_bearer(&self) -> bool {
+        self.live() && !self.withdrawn.load(Ordering::Relaxed)
     }
 
     pub(crate) fn live(&self) -> bool {
@@ -224,6 +245,13 @@ impl Slot {
     fn replace(&mut self, value: Option<Arc<TokenCacheValue>>) {
         self.generation = self.generation.wrapping_add(1);
         self.push_refreshes.clear();
+        // A private Bearer may outlive a conflicting slot, but an explicitly
+        // cleared Bearer must refresh even if its lifetime hint is still live.
+        if value.is_none() {
+            if let Some(old) = &self.cached {
+                old.withdrawn.store(true, Ordering::Relaxed);
+            }
+        }
         self.cached = value;
     }
 
@@ -302,17 +330,29 @@ impl TokenCache {
         reference: &Reference,
         op: RegistryOperation,
         value: TokenCacheValue,
-    ) -> Arc<TokenCacheValue> {
+    ) -> (Arc<TokenCacheValue>, u64) {
+        // A caller-provided push grant applies to the whole repository.
+        if op == RegistryOperation::Push {
+            value.allow_upload();
+        }
+        self.store_discovered(reference, op, value).await
+    }
+
+    // Discovery alone does not establish compatibility with an ongoing upload.
+    pub(crate) async fn store_discovered(
+        &self,
+        reference: &Reference,
+        op: RegistryOperation,
+        value: TokenCacheValue,
+    ) -> (Arc<TokenCacheValue>, u64) {
         let value = Arc::new(value);
         let mut tokens = self.tokens.write().await;
         let key = TokenCacheKey::new(reference, op);
         // Grant lifetime is independent of public discovery and the
         // in-progress exchanges coordinated by this slot.
-        tokens
-            .entry(key)
-            .or_default()
-            .replace(value.live().then(|| value.clone()));
-        value
+        let slot = tokens.entry(key).or_default();
+        slot.replace(value.live().then(|| value.clone()));
+        (value, slot.generation)
     }
 
     pub(crate) async fn snapshot(
@@ -398,7 +438,7 @@ impl TokenCache {
         &self,
         reference: &Reference,
         op: RegistryOperation,
-        rejected: Option<&Arc<TokenCacheValue>>,
+        rejected: Option<(&Arc<TokenCacheValue>, u64)>,
         challenge: &BearerChallenge,
     ) -> GrantSource<Arc<GrantFlight>> {
         let mut waited = None;
@@ -406,7 +446,10 @@ impl TokenCache {
             let mut tokens = self.tokens.write().await;
             let slot = tokens.entry(TokenCacheKey::new(reference, op)).or_default();
             if let Some(current) = slot.current() {
-                if rejected.is_some_and(|old| Arc::ptr_eq(current, old)) {
+                // A validated continuation can reinstall the exact same Arc.
+                if rejected.is_some_and(|(old, generation)| {
+                    generation == slot.generation && Arc::ptr_eq(current, old)
+                }) {
                     slot.replace(None);
                 } else if current.challenge.as_ref() == Some(challenge) {
                     // An earlier 401 arrived after another reader already refreshed.
@@ -717,7 +760,7 @@ mod tests {
             TokenCacheValue::grant(br#"{"token":"newer"}"#, 60, now_secs(), challenge.clone())
                 .unwrap();
         let op = RegistryOperation::Push;
-        let accepted = cache.store(&image, op, newer).await;
+        let (accepted, _) = cache.store(&image, op, newer).await;
         drop(first);
         let (observed, generation) = waiter.await.unwrap_err();
         assert_eq!(generation, 1);
@@ -760,6 +803,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejection_only_invalidates_the_observed_generation() {
+        let cache = TokenCache::new(60);
+        let image: Reference = "registry.example/cache:latest".parse().unwrap();
+        let op = RegistryOperation::Push;
+        let challenge = BearerChallenge {
+            realm: "https://registry.example/token".into(),
+            service: None,
+        };
+        let basic =
+            || TokenCacheValue::new(RegistryTokenType::Basic("user".into(), "pass".into()), 60);
+        for same_allocation in [true, false] {
+            let (old, generation) = cache.store(&image, op, basic()).await;
+            let reject = || cache.grant_flight(&image, op, Some((&old, generation)), &challenge);
+            drop(reject().await);
+            let (empty, cleared) = cache.snapshot_with_generation(&image, op).await;
+            assert!(empty.is_none());
+            assert_eq!(cleared, generation + 1);
+
+            let restored = if same_allocation {
+                old.clone()
+            } else {
+                Arc::new(basic())
+            };
+            cache.accept_upload(&image, cleared, restored.clone()).await;
+            let GrantSource::Pending(late) = reject().await else {
+                panic!("Basic cannot satisfy a Bearer challenge");
+            };
+            let bearer = TokenCacheValue::grant(
+                br#"{"token":"accepted"}"#,
+                60,
+                now_secs(),
+                challenge.clone(),
+            )
+            .unwrap();
+            cache
+                .accept_grant(&image, op, &late, Arc::new(bearer))
+                .await;
+            let (current, after) = cache.snapshot_with_generation(&image, op).await;
+            assert_eq!(after, cleared + 1);
+            assert!(Arc::ptr_eq(&current.unwrap(), &restored));
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_same_value_bearer_is_reused_after_a_generation_change() {
+        let cache = TokenCache::new(60);
+        let image: Reference = "registry.example/cache:latest".parse().unwrap();
+        let op = RegistryOperation::Push;
+        let challenge = BearerChallenge {
+            realm: "https://registry.example/token".into(),
+            service: None,
+        };
+        let grant = || {
+            TokenCacheValue::grant(br#"{"token":"same"}"#, 60, now_secs(), challenge.clone())
+                .unwrap()
+        };
+        let (old, generation) = cache.store(&image, op, grant()).await;
+        let reject = || cache.grant_flight(&image, op, Some((&old, generation)), &challenge);
+        let GrantSource::Pending(first) = reject().await else {
+            panic!("expected a refresh");
+        };
+        assert!(!old.reusable_bearer());
+        let newer = Arc::new(grant());
+        cache.accept_grant(&image, op, &first, newer.clone()).await;
+        assert!(
+            matches!(reject().await, GrantSource::Cached(value) if Arc::ptr_eq(&value, &newer))
+        );
+        assert!(newer.reusable_bearer());
+        assert_eq!(
+            cache.snapshot_with_generation(&image, op).await.1,
+            generation + 2
+        );
+    }
+
+    #[tokio::test]
     async fn upload_acceptance_requires_a_live_grant_and_the_observed_generation() {
         let cache = TokenCache::new(60);
         let image: Reference = "registry.example/cache:latest".parse().unwrap();
@@ -793,9 +911,9 @@ mod tests {
             .await;
         assert!(cache.snapshot(&image, op).await.is_none());
 
-        let current = cache.store(&image, op, grant(60)).await;
+        let (current, observed) = cache.store(&image, op, grant(60)).await;
         cache
-            .grant_flight(&image, op, Some(&current), &challenge)
+            .grant_flight(&image, op, Some((&current, observed)), &challenge)
             .await;
         cache
             .accept_upload(&image, generation, Arc::new(grant(60)))

@@ -65,8 +65,7 @@ enum ManifestDigest {
 pub(crate) enum UploadAuth {
     Anonymous,
     Registry,
-    Basic(Arc<TokenCacheValue>),
-    Bearer(BearerChallenge),
+    Accepted(Arc<TokenCacheValue>),
 }
 
 impl UploadAuth {
@@ -74,8 +73,8 @@ impl UploadAuth {
     // of its own. It must not erase a previously accepted method on PATCH.
     fn from_grant(value: &Arc<TokenCacheValue>) -> Option<Self> {
         match &value.token {
-            RegistryTokenType::Basic(..) => Some(Self::Basic(value.clone())),
-            RegistryTokenType::Bearer(_) => value.challenge.clone().map(Self::Bearer),
+            RegistryTokenType::Bearer(_) if value.challenge.is_none() => None,
+            _ => Some(Self::Accepted(value.clone())),
         }
     }
 }
@@ -393,7 +392,7 @@ impl Client {
         let Some(auth) = self.auth_store.read().await.get(registry).cloned() else {
             return Ok(None);
         };
-        self.discover(reference, &auth, op).await
+        Ok(self.discover(reference, &auth, op).await?.0)
     }
 
     async fn discover(
@@ -401,26 +400,31 @@ impl Client {
         image: &Reference,
         auth: &RegistryAuth,
         op: RegistryOperation,
-    ) -> Result<Option<Arc<TokenCacheValue>>> {
-        if let Some(value) = self.tokens.snapshot(image, op).await {
-            return Ok(Some(value));
+    ) -> Result<(Option<Arc<TokenCacheValue>>, u64)> {
+        let snapshot = self.tokens.snapshot_with_generation(image, op).await;
+        if snapshot.0.is_some() {
+            return Ok(snapshot);
         }
         // Serialize only discovery for this client's immutable binding and
         // repository. A non-cacheable grant belongs to its initiator alone.
         let discovery = self.tokens.discovery(image, op).await;
         let mut public_until = discovery.lock().await;
         if public_until.is_some_and(|end| now_epoch_secs() < end) {
-            return Ok(None);
+            return Ok(snapshot);
         }
-        if let Some(value) = self.tokens.snapshot(image, op).await {
-            return Ok(Some(value));
+        let snapshot = self.tokens.snapshot_with_generation(image, op).await;
+        if snapshot.0.is_some() {
+            return Ok(snapshot);
         }
         let grant = self._auth(image, auth, op).await?;
         match grant {
-            Some(value) => Ok(Some(self.tokens.store(image, op, value).await)),
+            Some(value) => {
+                let (value, generation) = self.tokens.store_discovered(image, op, value).await;
+                Ok((Some(value), generation))
+            }
             None => {
                 *public_until = Some(self.public_discovery_expiration());
-                Ok(None)
+                Ok(snapshot)
             }
         }
     }
@@ -540,7 +544,7 @@ impl Client {
         // Only listings discover first. A successful unauthenticated POST
         // also establishes how to send the upload body without a ping.
         let (cached, generation) = if matches!(replay, Replay::Listing) {
-            (self.discover(image, &auth, op).await?, 0)
+            self.discover(image, &auth, op).await?
         } else {
             self.tokens.snapshot_with_generation(image, op).await
         };
@@ -606,7 +610,12 @@ impl Client {
                 let (flight, value) = loop {
                     let flight = match self
                         .tokens
-                        .grant_flight(image, op, cached.as_ref(), &challenge)
+                        .grant_flight(
+                            image,
+                            op,
+                            cached.as_ref().map(|v| (v, generation)),
+                            &challenge,
+                        )
                         .await
                     {
                         GrantSource::Cached(value) => break (None, value),
@@ -646,6 +655,7 @@ impl Client {
                     break (Some(flight), value);
                 };
                 let result = retry.apply_token(&value.token)?.send().await?;
+                let session = replay.upload_auth(result.status(), Some(&value));
                 if let Some(flight) = flight.filter(|_| result.status().is_success()) {
                     match replay {
                         Replay::BeginUpload(pending) | Replay::Manifest(pending) => {
@@ -654,7 +664,7 @@ impl Client {
                         _ => self.tokens.accept_grant(image, op, &flight, value).await,
                     }
                 }
-                Ok((result, UploadAuth::Bearer(challenge)))
+                Ok((result, session))
             }
             _ => Ok((response, UploadAuth::Registry)),
         }
@@ -1085,7 +1095,7 @@ impl Client {
             RegistryTokenType::Bearer(token) => Some(token.token().to_owned()),
             RegistryTokenType::Basic(..) => None,
         };
-        self.tokens.store(image, operation, value).await;
+        self.tokens.store_discovered(image, operation, value).await;
         Ok(token)
     }
 
@@ -1889,6 +1899,9 @@ impl Client {
             .extract_location_header(image, res, url, &StatusCode::ACCEPTED)
             .await?;
         let location = upload_url(&location)?;
+        if let UploadAuth::Accepted(value) = &session {
+            value.allow_upload();
+        }
         if let Some(grant) = pending {
             grant.accept(&self.tokens, image).await;
         }
@@ -2813,23 +2826,7 @@ impl<'a> RequestBuilderWrapper<'a> {
         }
         let op = RegistryOperation::Push;
         let tokens = &self.client.tokens;
-        if let UploadAuth::Basic(accepted) = session {
-            let (current, generation) = tokens.snapshot_with_generation(image, op).await;
-            let grant = match current {
-                Some(value) if Arc::ptr_eq(&value, accepted) => {
-                    return Ok((self.apply_token(&value.token)?, None));
-                }
-                Some(value) => GrantSource::Cached(value),
-                None => GrantSource::Pending(UploadRefresh {
-                    generation,
-                    value: accepted.clone(),
-                    guard: None,
-                    discovery: None,
-                }),
-            };
-            return Ok((self.apply_token(&grant.value().token)?, Some(grant)));
-        }
-        let UploadAuth::Bearer(challenge) = session else {
+        let UploadAuth::Accepted(accepted) = session else {
             let Some(auth) = self
                 .client
                 .auth_store
@@ -2852,23 +2849,49 @@ impl<'a> RequestBuilderWrapper<'a> {
             return Ok((self.apply_token(&grant.value().token)?, Some(grant)));
         };
         let mut snapshot = tokens.snapshot_with_generation(image, op).await;
-        let (generation, guard) = loop {
+        let (challenge, generation, guard) = loop {
             let (cached, generation) = snapshot;
-            if let Some(grant) = cached {
-                if matches!(grant.token, RegistryTokenType::Basic(..)) {
+            let occupied = cached.is_some();
+            if let Some(current) = cached {
+                if Arc::ptr_eq(&current, accepted) {
+                    return Ok((self.apply_token(&current.token)?, None));
+                }
+                // A manifest can establish a matching Bearer challenge, but
+                // cannot by itself change the method accepted by this upload.
+                let compatible = match (&accepted.token, &current.token) {
+                    (RegistryTokenType::Bearer(_), RegistryTokenType::Bearer(_)) => {
+                        current.challenge == accepted.challenge
+                    }
+                    _ => current.upload_compatible(),
+                };
+                if compatible {
                     return Ok((
-                        self.apply_token(&grant.token)?,
-                        Some(GrantSource::Cached(grant)),
+                        self.apply_token(&current.token)?,
+                        Some(GrantSource::Cached(current)),
                     ));
                 }
-                if grant.challenge.as_ref() == Some(challenge) {
-                    return Ok((self.apply_token(&grant.token)?, None));
-                }
-                // An incompatible live grant occupies the slot. Refresh privately.
-                break (generation, None);
+            }
+            let Some(challenge) = &accepted.challenge else {
+                let request = self.apply_token(&accepted.token)?;
+                let restore = (!occupied).then(|| {
+                    GrantSource::Pending(UploadRefresh {
+                        generation,
+                        value: accepted.clone(),
+                        guard: None,
+                        discovery: None,
+                    })
+                });
+                return Ok((request, restore));
+            };
+            if accepted.reusable_bearer() {
+                return Ok((self.apply_token(&accepted.token)?, None));
+            }
+            if occupied {
+                // Refresh privately without displacing an incompatible grant.
+                break (challenge, generation, None);
             }
             match tokens.lock_push_refresh(image, generation, challenge).await {
-                Ok(guard) => break (generation, Some(guard)),
+                Ok(guard) => break (challenge, generation, Some(guard)),
                 Err(observed) => snapshot = observed,
             }
         };
@@ -2919,13 +2942,11 @@ impl<'a> RequestBuilderWrapper<'a> {
         if let Some(grant) = grant {
             if digest.is_none() {
                 upload_url(&location)?;
-                // A private refresh of an established method already uses
-                // the session's Basic value or the same Bearer challenge.
-                if matches!(grant, GrantSource::Cached(_))
-                    || matches!(session, UploadAuth::Registry)
-                {
-                    accepted = UploadAuth::from_grant(grant.value());
-                }
+                accepted = UploadAuth::from_grant(grant.value());
+            }
+            // A mount uses Registry with a digest and proves no upload method.
+            if !matches!(session, UploadAuth::Registry) || digest.is_none() {
+                grant.value().allow_upload();
             }
             if let Some(refresh) = grant.into_pending() {
                 refresh.accept(&client.tokens, image).await;
@@ -3652,7 +3673,7 @@ mod test {
         }
         assert!(
             matches!(Replay::BeginUpload(&mut None).upload_auth(StatusCode::ACCEPTED, Some(&grant)),
-            UploadAuth::Bearer(retained) if retained == challenge)
+            UploadAuth::Accepted(retained) if Arc::ptr_eq(&retained, &grant))
         );
     }
 
@@ -3939,10 +3960,7 @@ mod test {
                     })
                 });
                 assert!(client.try_bind_auth(image.resolve_registry(), &RegistryAuth::Anonymous));
-                let session = UploadAuth::Bearer(BearerChallenge {
-                    realm: "https://registry.example/token".into(),
-                    service: None,
-                });
+                let session = UploadAuth::Accepted(Arc::new(upload_bearer(0)));
                 let publish = |route| {
                     let client = &client;
                     let image = &image;
@@ -4122,47 +4140,170 @@ mod test {
         patch: Option<&'static str>,
         put: &'static str,
     ) -> Client {
+        let exchanged = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let client = Client::new_with_transport(
             ClientConfig {
                 use_monolithic_push: patch.is_none(),
                 ..Default::default()
             },
-            tower::service_fn(move |req: transport::Request| async move {
-                let (expected, status, location) = match *req.method() {
-                    Method::POST => (post, 202, "/upload"),
-                    Method::PATCH => (patch.unwrap(), 202, "/next"),
-                    Method::PUT => {
-                        assert_eq!(
-                            req.uri().path(),
-                            if patch.is_some() { "/next" } else { "/upload" }
-                        );
-                        (put, 201, "/blob")
-                    }
-                    Method::GET => {
-                        assert_eq!(put, "Bearer fresh");
-                        assert_eq!(req.uri().path(), "/token");
-                        return Ok::<_, Infallible>(http::Response::new(transport::Body::from(
-                            r#"{"token":"fresh"}"#,
-                        )));
-                    }
-                    _ => panic!("unexpected request"),
-                };
-                assert_eq!(req.headers()[AUTHORIZATION], expected);
-                if req.method() == Method::PATCH || (req.method() == Method::PUT && patch.is_none())
-                {
-                    assert_eq!(transport::collect(req.into_body()).await.unwrap(), "{}");
+            tower::service_fn(move |req: transport::Request| {
+                if req.method() == Method::GET {
+                    assert!(!exchanged.swap(true, std::sync::atomic::Ordering::Relaxed));
                 }
-                tokio::task::yield_now().await;
-                Ok(http::Response::builder()
-                    .status(status)
-                    .header(LOCATION, location)
-                    .body(transport::Body::empty())
-                    .unwrap())
+                async move {
+                    let (expected, status, location) = match *req.method() {
+                        Method::POST => (post, 202, "/upload"),
+                        Method::PATCH => (patch.unwrap(), 202, "/next"),
+                        Method::PUT => {
+                            assert_eq!(
+                                req.uri().path(),
+                                if patch.is_some() { "/next" } else { "/upload" }
+                            );
+                            (put, 201, "/blob")
+                        }
+                        Method::GET => {
+                            assert_eq!(put, "Bearer fresh");
+                            assert_eq!(req.uri().path(), "/token");
+                            return Ok::<_, Infallible>(http::Response::new(
+                                transport::Body::from(r#"{"token":"fresh"}"#),
+                            ));
+                        }
+                        _ => panic!("unexpected request"),
+                    };
+                    assert_eq!(req.headers()[AUTHORIZATION], expected);
+                    if req.method() == Method::PATCH
+                        || (req.method() == Method::PUT && patch.is_none())
+                    {
+                        assert_eq!(transport::collect(req.into_body()).await.unwrap(), "{}");
+                    }
+                    tokio::task::yield_now().await;
+                    Ok(http::Response::builder()
+                        .status(status)
+                        .header(LOCATION, location)
+                        .body(transport::Body::empty())
+                        .unwrap())
+                }
             }),
         );
         let auth = RegistryAuth::Basic("user".into(), "pass".into());
         assert!(client.try_bind_auth("registry.example", &auth));
         client
+    }
+
+    #[rstest]
+    #[case::bearer_to_basic(upload_bearer(60), upload_basic(), "Bearer current", BASIC_UPLOAD)]
+    #[case::basic_to_bearer(upload_basic(), upload_bearer(60), BASIC_UPLOAD, "Bearer current")]
+    #[tokio::test]
+    async fn upload_method_changes_require_upload_acceptance(
+        #[case] accepted: TokenCacheValue,
+        #[case] other: TokenCacheValue,
+        #[case] own: &'static str,
+        #[case] post: &'static str,
+        #[values(false, true)] streamed: bool,
+        #[values(false, true)] verified: bool,
+    ) -> anyhow::Result<()> {
+        let image: Reference = "registry.example/cache:latest".parse()?;
+        let op = RegistryOperation::Push;
+        let client = accepted_upload_client(post, None, if verified { post } else { own });
+        // The manifest owns the slot. The upload has a private
+        // accepted grant, and a second POST can validate the peer.
+        let peer = Arc::new(other);
+        client.tokens.accept_upload(&image, 0, peer.clone()).await;
+        let value = Arc::new(accepted);
+        let session =
+            Replay::BeginUpload(&mut None).upload_auth(StatusCode::ACCEPTED, Some(&value));
+        client.tokens.accept_upload(&image, 0, value).await;
+        let mut begin = Box::pin(client.begin_upload(&image));
+        assert!(futures_util::poll!(&mut begin).is_pending());
+        assert!(!peer.upload_compatible());
+        if verified {
+            begin.await?;
+        } else {
+            drop(begin);
+        }
+        assert_eq!(peer.upload_compatible(), verified);
+        let url = "https://registry.example/upload".parse()?;
+        let bytes = Bytes::from_static(b"{}");
+        let location = if streamed {
+            let body = stream::once(async move { Ok(bytes) });
+            client
+                .push_stream_monolithically(url, &session, &image, body, 2, EMPTY_JSON_DIGEST)
+                .await?
+        } else {
+            client
+                .push_monolithically(url, &session, &image, bytes, EMPTY_JSON_DIGEST)
+                .await?
+        };
+        assert_eq!(location, "https://registry.example/blob");
+        let (current, generation) = client.tokens.snapshot_with_generation(&image, op).await;
+        assert_eq!(generation, 1);
+        assert!(Arc::ptr_eq(&current.unwrap(), &peer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_reuses_only_matching_discovered_bearers() -> anyhow::Result<()> {
+        let image: Reference = "registry.example/cache:latest".parse()?;
+        let client = accepted_upload_client(BASIC_UPLOAD, None, BASIC_UPLOAD);
+        let session = UploadAuth::Accepted(Arc::new(upload_bearer(60)));
+        let mut other = upload_bearer(60);
+        other.challenge.as_mut().unwrap().service = Some("other".into());
+        for (value, matching) in [
+            (upload_basic(), false),
+            (other, false),
+            (upload_bearer(60), true),
+        ] {
+            let (current, _) = client
+                .tokens
+                .store_discovered(&image, RegistryOperation::Push, value)
+                .await;
+            let (_, selected) = client
+                .request(Method::PUT, "https://registry.example/upload")?
+                .apply_upload_auth(&image, &session)
+                .await?;
+            if matching {
+                assert!(
+                    matches!(selected, Some(GrantSource::Cached(value)) if Arc::ptr_eq(&value, &current))
+                );
+            } else {
+                assert!(selected.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_private_refresh_is_reused_after_patch() -> anyhow::Result<()> {
+        let image: Reference = "registry.example/cache:latest".parse()?;
+        let client = accepted_upload_client(BASIC_UPLOAD, Some("Bearer fresh"), "Bearer fresh");
+        let peer = Arc::new(upload_basic());
+        client.tokens.accept_upload(&image, 0, peer.clone()).await;
+        let mut session = UploadAuth::Accepted(Arc::new(upload_bearer(0)));
+        let (next, _) = client
+            .push_chunk(
+                "https://registry.example/upload",
+                &mut session,
+                &image,
+                Bytes::from_static(b"{}"),
+                0,
+            )
+            .await?;
+        let UploadAuth::Accepted(fresh) = &session else {
+            panic!("expected a private grant")
+        };
+        assert!(fresh.reusable_bearer());
+        assert!(fresh.upload_compatible());
+        let location = client
+            .end_push_chunked_session(&next, &session, &image, EMPTY_JSON_DIGEST)
+            .await?;
+        assert_eq!(location, "https://registry.example/blob");
+        let current = client
+            .tokens
+            .snapshot(&image, RegistryOperation::Push)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&current, &peer));
+        Ok(())
     }
 
     #[tokio::test]
@@ -4176,7 +4317,7 @@ mod test {
             (false, Some(0)),
         ] {
             let client = accepted_upload_client(BASIC_UPLOAD, None, BASIC_UPLOAD);
-            let original = client.tokens.store(&image, op, upload_basic()).await;
+            let (original, _) = client.tokens.store(&image, op, upload_basic()).await;
             let body = stream::once(async { Ok(Bytes::from_static(b"{}")) });
             let mut upload =
                 Box::pin(client.push_blob_stream(&image, body, EMPTY_JSON_DIGEST, Some(2)));
@@ -4233,8 +4374,7 @@ mod test {
                 client.tokens.store(&image, op, upload_bearer(0)).await;
             } else {
                 // A waiting Bearer refresh observes a newer accepted Basic grant.
-                let expired = client.tokens.store(&image, op, upload_bearer(0)).await;
-                let (_, generation) = client.tokens.snapshot_with_generation(&image, op).await;
+                let (expired, generation) = client.tokens.store(&image, op, upload_bearer(0)).await;
                 let guard = client
                     .tokens
                     .lock_push_refresh(&image, generation, expired.challenge.as_ref().unwrap())
@@ -4301,7 +4441,7 @@ mod test {
             let session = if discover {
                 UploadAuth::Registry
             } else {
-                UploadAuth::Bearer(challenge.clone())
+                UploadAuth::Accepted(Arc::new(upload_bearer(0)))
             };
             let mut upload = pin!(client
                 .request(Method::PATCH, url)?
@@ -4324,7 +4464,7 @@ mod test {
             let (location, accepted) = upload.await?;
             assert_eq!(location, "https://registry.example/next");
             assert!(
-                matches!(accepted.as_ref().unwrap_or(&session), UploadAuth::Bearer(value) if value == &challenge)
+                matches!(accepted.as_ref().unwrap_or(&session), UploadAuth::Accepted(value) if value.challenge.as_ref() == Some(&challenge))
             );
             let Some(RegistryTokenType::Bearer(token)) = client.tokens.get(&image, op).await else {
                 panic!("expected a cached push grant");
