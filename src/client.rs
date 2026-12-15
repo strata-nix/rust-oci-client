@@ -68,6 +68,13 @@ pub(crate) enum UploadAuth {
     Bearer(BearerChallenge),
 }
 
+struct UploadRefresh {
+    generation: u64,
+    value: TokenCacheValue,
+    // Waiters can use the accepted grant only after response validation.
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 // A push replay can authenticate successfully without completing its operation.
 // Only the caller that validates the response may commit the pending grant.
 enum PendingGrant {
@@ -2688,7 +2695,7 @@ impl<'a> RequestBuilderWrapper<'a> {
         self,
         image: &Reference,
         session: &UploadAuth,
-    ) -> Result<(Self, Option<(u64, TokenCacheValue)>)> {
+    ) -> Result<(Self, Option<UploadRefresh>)> {
         let op = RegistryOperation::Push;
         let challenge = match session {
             UploadAuth::Anonymous => return Ok((self, None)),
@@ -2698,12 +2705,24 @@ impl<'a> RequestBuilderWrapper<'a> {
         if !self.targets_credential_registry(image)? {
             return Ok((self, None));
         }
-        let (cached, generation) = self.client.tokens.snapshot_with_generation(image, op).await;
-        if let Some(grant) = cached {
-            if grant.challenge.as_ref() == Some(challenge) {
-                return Ok((self.apply_token(&grant.token)?, None));
+        let tokens = &self.client.tokens;
+        let (generation, guard) = loop {
+            let (cached, generation) = tokens.snapshot_with_generation(image, op).await;
+            if let Some(grant) = cached {
+                if grant.challenge.as_ref() == Some(challenge) {
+                    return Ok((self.apply_token(&grant.token)?, None));
+                }
+                // An incompatible live grant occupies the slot. Refresh privately.
+                break (generation, None);
             }
-        }
+            if let Some(guard) = tokens
+                .lock_upload_refresh(image, generation, challenge)
+                .await
+            {
+                break (generation, Some(guard));
+            }
+            // Publication changed the generation while we waited. Read it again.
+        };
         let auth = self
             .client
             .auth_store
@@ -2718,7 +2737,13 @@ impl<'a> RequestBuilderWrapper<'a> {
             .client
             .exchange_bearer(image, &auth, op, challenge.clone())
             .await?;
-        Ok((self.apply_token(&value.token)?, Some((generation, value))))
+        let request = self.apply_token(&value.token)?;
+        let refresh = UploadRefresh {
+            generation,
+            guard: guard.filter(|_| value.live()),
+            value,
+        };
+        Ok((request, Some(refresh)))
     }
 
     // Send exactly once. Only a validated PATCH or final PUT can publish a refresh.
@@ -2740,11 +2765,15 @@ impl<'a> RequestBuilderWrapper<'a> {
                     .await?
             }
         };
-        if let Some((generation, value)) = refresh {
+        if let Some(refresh) = refresh {
             if digest.is_none() {
                 upload_url(&location)?;
             }
-            client.tokens.accept_upload(image, generation, value).await;
+            client
+                .tokens
+                .accept_upload(image, refresh.generation, refresh.value)
+                .await;
+            drop(refresh.guard);
         }
         Ok(location)
     }
@@ -3654,6 +3683,106 @@ mod test {
             &current,
             &client.tokens.snapshot(&image, op).await.unwrap()
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_upload_refresh_waits_only_for_a_reusable_grant() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let image: Reference = "registry.example/cache:latest".parse()?;
+        let op = RegistryOperation::Push;
+        for (ttl, cancel) in [(60, false), (60, true), (0, false)] {
+            let exchanges = Arc::new(AtomicUsize::new(0));
+            let bodies = Arc::new(AtomicUsize::new(0));
+            let client = Client::new_with_transport(ClientConfig::default(), {
+                let exchanges = exchanges.clone();
+                let bodies = bodies.clone();
+                tower::service_fn(move |req: transport::Request| {
+                    let exchanges = exchanges.clone();
+                    let bodies = bodies.clone();
+                    async move {
+                        let response = match *req.method() {
+                            Method::POST => {
+                                assert_eq!(req.headers()[AUTHORIZATION], "Bearer initial");
+                                http::Response::builder()
+                                    .status(StatusCode::ACCEPTED)
+                                    .header(LOCATION, "/upload")
+                                    .body(transport::Body::empty())
+                                    .unwrap()
+                            }
+                            Method::GET => {
+                                assert_eq!(req.uri().path(), "/token");
+                                let n = exchanges.fetch_add(1, Relaxed);
+                                http::Response::new(transport::Body::from(format!(
+                                    r#"{{"token":"fresh-{n}","expires_in":{ttl}}}"#
+                                )))
+                            }
+                            Method::PUT => {
+                                let n = bodies.fetch_add(1, Relaxed);
+                                let id = if ttl == 0 || cancel { n } else { 0 };
+                                assert_eq!(
+                                    req.headers()[AUTHORIZATION],
+                                    format!("Bearer fresh-{id}")
+                                );
+                                assert_eq!(
+                                    transport::collect(req.into_body()).await.unwrap(),
+                                    "{}"
+                                );
+                                tokio::task::yield_now().await;
+                                http::Response::builder()
+                                    .status(StatusCode::CREATED)
+                                    .header(LOCATION, "/blob")
+                                    .body(transport::Body::empty())
+                                    .unwrap()
+                            }
+                            _ => panic!("unexpected request"),
+                        };
+                        Ok::<_, Infallible>(response)
+                    }
+                })
+            });
+            assert!(client.try_bind_auth(image.resolve_registry(), &RegistryAuth::Anonymous));
+            let initial = |seconds| {
+                TokenCacheValue::grant(
+                    br#"{"token":"initial"}"#,
+                    seconds,
+                    now_epoch_secs(),
+                    BearerChallenge {
+                        realm: "https://registry.example/token".into(),
+                        service: None,
+                    },
+                )
+            };
+            client.tokens.store(&image, op, initial(60)?).await;
+            let (url_a, auth_a) = client.begin_upload(&image).await?;
+            let (url_b, auth_b) = client.begin_upload(&image).await?;
+            // Put both accepted sessions at the same empty generation without sleeping.
+            client.tokens.store(&image, op, initial(0)?).await;
+            let upload = |url, auth| {
+                let body = stream::once(async { Ok(Bytes::from_static(b"{}")) });
+                client.push_stream_monolithically(url, auth, &image, body, 2, EMPTY_JSON_DIGEST)
+            };
+            let mut a = Box::pin(upload(url_a, &auth_a));
+            let mut b = pin!(upload(url_b, &auth_b));
+            assert!(futures_util::poll!(&mut a).is_pending());
+            assert!(futures_util::poll!(&mut b).is_pending());
+            assert!(client.tokens.snapshot(&image, op).await.is_none());
+            assert_eq!(exchanges.load(Relaxed), if ttl == 0 { 2 } else { 1 });
+            assert_eq!(bodies.load(Relaxed), exchanges.load(Relaxed));
+            if cancel {
+                drop(a);
+            } else {
+                a.await?;
+            }
+            b.await?;
+            assert_eq!(
+                exchanges.load(Relaxed),
+                if ttl == 0 || cancel { 2 } else { 1 }
+            );
+            assert_eq!(bodies.load(Relaxed), 2);
+            assert_eq!(client.tokens.snapshot(&image, op).await.is_some(), ttl > 0);
+        }
         Ok(())
     }
 

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Weak};
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, RwLock};
 use tracing::{debug, warn};
 // On native targets, `web_time` is the same as `std::time`. On
 // `wasm32-unknown-unknown`, `std::time::SystemTime::now()` panics, but
@@ -199,11 +199,14 @@ struct Slot {
     // Only active requests own a flight. Cancellation or refusal never
     // leaves a failed future or a credential in the cache.
     flights: Vec<(BearerChallenge, Weak<GrantFlight>)>,
+    // Upload bodies wait for acceptance without joining resource or discovery flights.
+    upload_refreshes: Vec<(BearerChallenge, Weak<Mutex<()>>)>,
 }
 
 impl Slot {
     fn replace(&mut self, value: Option<Arc<TokenCacheValue>>) {
         self.generation = self.generation.wrapping_add(1);
+        self.upload_refreshes.clear();
         self.cached = value;
     }
 
@@ -294,6 +297,40 @@ impl TokenCache {
             .get(&TokenCacheKey::new(reference, op))
             .map(|slot| (slot.current().cloned(), slot.generation))
             .unwrap_or_default()
+    }
+
+    // A changed generation sends the caller back to the live-grant lookup.
+    pub(crate) async fn lock_upload_refresh(
+        &self,
+        reference: &Reference,
+        generation: u64,
+        challenge: &BearerChallenge,
+    ) -> Option<OwnedMutexGuard<()>> {
+        let key = TokenCacheKey::new(reference, RegistryOperation::Push);
+        let mut tokens = self.tokens.write().await;
+        let slot = tokens.entry(key).or_default();
+        if slot.generation != generation {
+            return None;
+        }
+        slot.upload_refreshes
+            .retain(|(_, lock)| lock.strong_count() > 0);
+        if let Some(lock) = slot
+            .upload_refreshes
+            .iter()
+            .find(|(key, _)| key == challenge)
+            .and_then(|(_, lock)| lock.upgrade())
+        {
+            drop(tokens);
+            let guard = lock.lock_owned().await;
+            let (_, current) = self
+                .snapshot_with_generation(reference, RegistryOperation::Push)
+                .await;
+            return (current == generation).then_some(guard);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        slot.upload_refreshes
+            .push((challenge.clone(), Arc::downgrade(&lock)));
+        Some(lock.try_lock_owned().expect("new upload refresh lock"))
     }
 
     pub(crate) async fn accept_upload(
@@ -581,6 +618,45 @@ mod tests {
     fn malformed_jwt_payload_returns_none(#[case] payload: String) {
         let token = format!("e30.{payload}.signature");
         assert!(bearer_token_cache_expiration(&token, 60, now_secs()).is_none());
+    }
+
+    #[tokio::test]
+    async fn upload_refresh_waits_only_for_the_same_scope_challenge_and_generation() {
+        let cache = TokenCache::new(60);
+        let image: Reference = "registry.example/cache:latest".parse().unwrap();
+        let other: Reference = "registry.example/other:latest".parse().unwrap();
+        let challenge = BearerChallenge {
+            realm: "https://registry.example/token".into(),
+            service: None,
+        };
+        let other_service = BearerChallenge {
+            service: Some("other".into()),
+            ..challenge.clone()
+        };
+        let first = cache
+            .lock_upload_refresh(&image, 0, &challenge)
+            .await
+            .unwrap();
+        let mut waiter = std::pin::pin!(cache.lock_upload_refresh(&image, 0, &challenge));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        for (reference, key) in [(&other, &challenge), (&image, &other_service)] {
+            let mut independent = std::pin::pin!(cache.lock_upload_refresh(reference, 0, key));
+            assert!(matches!(
+                futures_util::poll!(&mut independent),
+                std::task::Poll::Ready(Some(_))
+            ));
+        }
+        let newer =
+            TokenCacheValue::grant(br#"{"token":"newer"}"#, 60, now_secs(), challenge.clone())
+                .unwrap();
+        let op = RegistryOperation::Push;
+        let accepted = cache.store(&image, op, newer).await;
+        drop(first);
+        assert!(waiter.await.is_none());
+        assert!(Arc::ptr_eq(
+            &accepted,
+            &cache.snapshot(&image, op).await.unwrap()
+        ));
     }
 
     #[tokio::test]
