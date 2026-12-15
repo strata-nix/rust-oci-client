@@ -81,6 +81,35 @@ async fn public_reads_skip_discovery_even_on_fresh_clients() {
 }
 
 #[tokio::test]
+async fn raw_manifest_checks_header_encoding_then_distinct_pin_before_header_body() {
+    use sha2::Digest as _;
+    let pin = format!("sha512:{}", "0".repeat(128));
+    let reference = image().clone_with_digest(pin.clone());
+    let client = registry(|step, _| {
+        let header = match step {
+            0 => "sha256:invalid".to_owned(),
+            1 => format!("sha256:{}", "0".repeat(64)),
+            _ => panic!("unexpected request"),
+        };
+        Response::builder()
+            .header("Docker-Content-Digest", header)
+            .body(Body::from("{}"))
+            .unwrap()
+    });
+    assert!(matches!(
+        client
+            .pull_manifest_raw_with_stored_auth(&reference, &[])
+            .await,
+        Err(Error::DigestError(DigestError::InvalidEncoding))
+    ));
+    assert!(matches!(
+        client.pull_manifest_raw_with_stored_auth(&reference, &[]).await,
+        Err(Error::DigestError(DigestError::VerificationError { expected, actual }))
+            if expected == pin && actual == format!("sha512:{}", hex::encode(sha2::Sha512::digest("{}")))
+    ));
+}
+
+#[tokio::test]
 async fn raw_manifest_can_prefer_verified_sha256_without_changing_canonical_digest() {
     use sha2::Digest as _;
     let sha = format!("sha256:{}", hex::encode(sha2::Sha256::digest("{}")));
@@ -92,6 +121,8 @@ async fn raw_manifest_can_prefer_verified_sha256_without_changing_canonical_dige
         (image(), vec![&alt, &other, &sha], &sha),
         (image(), vec![&sha, &alt], &sha),
         (pinned.clone(), vec![], &sha),
+        (pinned.clone(), vec![&sha], &sha),
+        (image().clone_with_digest(alt.clone()), vec![&sha], &sha),
         (pinned, vec![&other, &alt], &sha),
         (image(), vec![&alt], &alt),
     ] {

@@ -32,7 +32,8 @@ pub use crate::digest::{ExpectedDigest, Sha256Digest, Sha256Manifest};
 pub use crate::types::*;
 
 use crate::digest::{
-    checked_digest_headers, digest_headers, validate_digest, BlobDigests, Digester, PartialDigest,
+    checked_digest_headers, digest_headers, verify_manifest_reference, BlobDigests, Digester,
+    PartialDigest,
 };
 use crate::errors::*;
 use crate::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest, OciManifest, Versioned};
@@ -1510,11 +1511,11 @@ impl Client {
             Some(first) => {
                 // Verify a distinct pin first, retaining the registry's canonical claim.
                 if let Some(pin) = image.digest().filter(|pin| *pin != first.as_str()) {
-                    validate_digest(&body, None, Some(pin))?;
+                    verify_manifest_reference(&body, Some(pin))?;
                 }
                 first.verify(&body)?
             }
-            None => validate_digest(&body, None, image.digest())?,
+            None => verify_manifest_reference(&body, image.digest())?,
         };
         if prefer_sha256 && !digest.starts_with("sha256:") {
             if let Some(pin) = image.digest().filter(|d| d.starts_with("sha256:")) {

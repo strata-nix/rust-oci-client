@@ -2,7 +2,6 @@
 
 use http::HeaderMap;
 use sha2::Digest as _;
-use std::fmt::{Display, Formatter};
 
 use crate::{manifest::OciImageManifest, sha256_digest};
 
@@ -43,13 +42,6 @@ pub enum DigestError {
 pub struct Digest<'a> {
     pub algorithm: &'a str,
     pub digest: &'a str,
-}
-
-impl<'a> Display for Digest<'a> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let Digest { algorithm, digest } = self;
-        write!(f, "{algorithm}:{digest}")
-    }
 }
 
 impl<'a> Digest<'a> {
@@ -100,6 +92,20 @@ impl Algorithm {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     }
 
+    fn verify(self, body: &[u8], expected: &str) -> Result<String> {
+        let mut digester = self.digester();
+        digester.update(body);
+        let actual = digester.finalize();
+        tracing::debug!(hex = %actual, "Computed digest of payload");
+        if actual != expected {
+            return Err(DigestError::VerificationError {
+                expected: expected.to_owned(),
+                actual,
+            });
+        }
+        Ok(actual)
+    }
+
     fn digester(self) -> Digester {
         match self {
             Self::Sha256 => Digester::Sha256(sha2::Sha256::new()),
@@ -132,17 +138,7 @@ impl<'a> ExpectedDigest<'a> {
     }
 
     pub(crate) fn verify(self, body: &[u8]) -> Result<String> {
-        let mut digester = self.digester();
-        digester.update(body);
-        let actual = digester.finalize();
-        tracing::debug!(hex = %actual, "Computed digest of payload");
-        if actual != self.0 {
-            return Err(DigestError::VerificationError {
-                expected: self.0.to_owned(),
-                actual,
-            });
-        }
-        Ok(actual)
+        self.1.verify(body, self.0)
     }
 
     pub(crate) fn same_algorithm(self, digester: &Digester) -> bool {
@@ -406,59 +402,13 @@ impl BlobDigests {
     }
 }
 
-/// Given the optional digest header value and digest of the reference, returns the digest of the
-/// content, validating that the digest of the content matches the proper digest. If neither a
-/// header digest or a reference digest is provided, then the body is digested and returned as the
-/// digest. If both digests are provided, but they use different algorithms, then the header digest
-/// is returned after validation as according to the spec it is the "canonical" digest for the given
-/// content.
-pub fn validate_digest(
-    body: &[u8],
-    digest_header: Option<String>,
-    reference_digest: Option<&str>,
-) -> Result<String> {
-    let digest_header = digest_header.as_ref().map(|s| Digest::new(s)).transpose()?;
-    let reference_digest = reference_digest.map(Digest::new).transpose()?;
-    match (digest_header, reference_digest) {
-        // If both digests are equal, then just calculate once
-        (Some(digest), Some(reference)) if digest == reference => {
-            calculate_and_validate(body, digest)
-        }
-        (Some(digest), Some(reference)) => {
-            calculate_and_validate(body, reference)?;
-            calculate_and_validate(body, digest)
-        }
-        (Some(digest), None) => calculate_and_validate(body, digest),
-        (None, Some(reference)) => calculate_and_validate(body, reference),
-        // If we have neither, just digest the body
-        (None, None) => Ok(sha256_digest(body)),
+// A reference with a supported algorithm but noncanonical bytes reports a
+// verification mismatch. Only header claims require canonical encoding up front.
+pub(crate) fn verify_manifest_reference(body: &[u8], pin: Option<&str>) -> Result<String> {
+    match pin {
+        Some(pin) => Digest::new(pin)?.supported_algorithm()?.verify(body, pin),
+        None => Ok(sha256_digest(body)),
     }
-}
-
-/// Helper for calculating and validating the digest of the given content
-fn calculate_and_validate(content: &[u8], parsed_digest: Digest) -> Result<String> {
-    let digest_calculated = match parsed_digest.algorithm {
-        "sha256" => hex::encode(sha2::Sha256::digest(content)),
-        "sha384" => hex::encode(sha2::Sha384::digest(content)),
-        "sha512" => hex::encode(sha2::Sha512::digest(content)),
-        other => return Err(DigestError::UnsupportedAlgorithm(other.to_string())),
-    };
-    let hex = Digest {
-        algorithm: parsed_digest.algorithm,
-        digest: &digest_calculated,
-    };
-    tracing::debug!(%hex, "Computed digest of payload");
-    if hex != parsed_digest {
-        return Err(DigestError::VerificationError {
-            expected: parsed_digest.to_string(),
-            actual: Digest {
-                algorithm: parsed_digest.algorithm,
-                digest: &digest_calculated,
-            }
-            .to_string(),
-        });
-    }
-    Ok(hex.to_string())
 }
 
 #[cfg(test)]
@@ -581,61 +531,28 @@ mod tests {
     #[test]
     fn test_validate_digest() {
         let body = b"hello world";
-        let digest_sha256 = format!("sha256:{}", hex::encode(sha2::Sha256::digest(body)));
-        let digest_sha384 = format!("sha384:{}", hex::encode(sha2::Sha384::digest(body)));
-
-        // Test case 1: Both digests are equal
-        assert_eq!(
-            validate_digest(body, Some(digest_sha256.clone()), Some(&digest_sha256))
-                .expect("Failed to validate digest with matching header and reference"),
-            digest_sha256
-        );
-
-        // Test case 2: Different digests
-        assert_eq!(
-            validate_digest(body, Some(digest_sha256.clone()), Some(&digest_sha384))
-                .expect("Failed to validate digest with different header and reference"),
-            digest_sha256
-        );
-
-        // Test case 3: Only digest_header
-        assert_eq!(
-            validate_digest(body, Some(digest_sha256.clone()), None)
-                .expect("Failed to validate digest with only header"),
-            digest_sha256
-        );
-
-        // Test case 4: Only reference_digest
-        assert_eq!(
-            validate_digest(body, None, Some(&digest_sha384))
-                .expect("Failed to validate digest with only reference"),
-            digest_sha384
-        );
-
-        // Test case 5: No digests provided
-        assert_eq!(
-            validate_digest(body, None, None)
-                .expect("Failed to validate digest with no digests provided"),
-            digest_sha256
-        );
-
-        // Test case 6: Invalid digest
-        let invalid_digest = "sha256:invalid";
-        validate_digest(body, Some(invalid_digest.to_string()), None)
-            .expect_err("Expected error for invalid digest");
-
-        // Test case 7: Valid header digest and invalid layer digest
-        let invalid_layer_digest = "sha512:invalid";
-        validate_digest(
-            body,
-            Some(digest_sha256.clone()),
-            Some(invalid_layer_digest),
-        )
-        .expect_err("Expected error for invalid layer digest");
-
-        // Test case 8: Unsupported algorithm
-        let unsupported_digest = "md5:d41d8cd98f00b204e9800998ecf8427e";
-        validate_digest(body, Some(unsupported_digest.to_string()), None)
-            .expect_err("Expected error for unsupported algorithm");
+        let sha = format!("sha256:{}", hex::encode(sha2::Sha256::digest(body)));
+        assert_eq!(verify_manifest_reference(body, None).unwrap(), sha);
+        for pin in [
+            sha,
+            format!("sha384:{}", hex::encode(sha2::Sha384::digest(body))),
+            format!("sha512:{}", hex::encode(sha2::Sha512::digest(body))),
+        ] {
+            assert_eq!(verify_manifest_reference(body, Some(&pin)).unwrap(), pin);
+            let invalid = format!("{}:invalid", pin.split_once(':').unwrap().0);
+            assert!(matches!(
+                verify_manifest_reference(body, Some(&invalid)),
+                Err(DigestError::VerificationError { expected, actual })
+                    if expected == invalid && actual == pin
+            ));
+        }
+        assert!(matches!(
+            verify_manifest_reference(body, Some("missing")),
+            Err(DigestError::MissingAlgorithm)
+        ));
+        assert!(matches!(
+            verify_manifest_reference(body, Some("md5:abc")),
+            Err(DigestError::UnsupportedAlgorithm(a)) if a == "md5"
+        ));
     }
 }
