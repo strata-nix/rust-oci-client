@@ -68,6 +68,11 @@ pub(crate) enum UploadAuth {
     Bearer(BearerChallenge),
 }
 
+enum Discovery {
+    Granted(TokenCacheValue),
+    Bearer(BearerChallenge),
+}
+
 struct UploadRefresh {
     generation: u64,
     value: TokenCacheValue,
@@ -79,8 +84,7 @@ struct UploadRefresh {
 // Only the caller that validates the response may commit the pending grant.
 enum PendingGrant {
     Private {
-        generation: u64,
-        value: TokenCacheValue,
+        refresh: UploadRefresh,
         // Keep same-scope discovery serialized until acceptance. A failed or
         // cancelled operation drops the guard without sharing its grant.
         discovery: Option<tokio::sync::OwnedMutexGuard<Option<u64>>>,
@@ -94,13 +98,11 @@ enum PendingGrant {
 impl PendingGrant {
     async fn accept(self, tokens: &TokenCache, image: &Reference) {
         match self {
-            Self::Private {
-                generation,
-                value,
-                discovery,
-            } => {
-                tokens.accept_upload(image, generation, value).await;
-                drop(discovery);
+            Self::Private { refresh, discovery } => {
+                tokens
+                    .accept_upload(image, refresh.generation, refresh.value)
+                    .await;
+                drop((refresh.guard, discovery));
             }
             Self::Bearer { flight, value } => {
                 tokens
@@ -363,30 +365,18 @@ impl Client {
         if let Some(value) = self.tokens.snapshot(image, op).await {
             return Ok(Some(value));
         }
-        let grant = self
-            .discover_uncached(image, auth, op, &mut public_until)
-            .await?;
+        let grant = self._auth(image, auth, op).await?;
         match grant {
             Some(value) => Ok(Some(self.tokens.store(image, op, value).await)),
-            None => Ok(None),
+            None => {
+                *public_until = Some(self.public_discovery_expiration());
+                Ok(None)
+            }
         }
     }
 
-    async fn discover_uncached(
-        &self,
-        image: &Reference,
-        auth: &RegistryAuth,
-        op: RegistryOperation,
-        public_until: &mut Option<u64>,
-    ) -> Result<Option<TokenCacheValue>> {
-        let grant = self._auth(image, auth, op).await?;
-        if grant.is_none() {
-            *public_until = Some(
-                now_epoch_secs()
-                    .saturating_add(self.tokens.default_expiration_secs.min(300) as u64),
-            );
-        }
-        Ok(grant)
+    fn public_discovery_expiration(&self) -> u64 {
+        now_epoch_secs().saturating_add(self.tokens.default_expiration_secs.min(300) as u64)
     }
 
     /// Send a bodyless manifest or blob read.
@@ -468,31 +458,59 @@ impl Client {
             }
             let discovery = self.tokens.discovery(image, op).await;
             let mut public_until = discovery.lock_owned().await;
-            let (current, generation) = self.tokens.snapshot_with_generation(image, op).await;
-            let mut fresh = None;
-            let grant = if let Some(value) = current.as_deref() {
-                value
+            let (mut current, generation) = self.tokens.snapshot_with_generation(image, op).await;
+            let mut guard = None;
+            let fresh = if current.is_some() {
+                None
             } else {
                 if public_until.is_some_and(|end| now_epoch_secs() < end) {
                     return Ok((response, UploadAuth::Registry));
                 }
-                let Some(value) = self
-                    .discover_uncached(image, &auth, op, &mut public_until)
-                    .await?
-                else {
+                let Some(discovered) = self.discover_registry(image, &auth).await? else {
+                    *public_until = Some(self.public_discovery_expiration());
                     return Ok((response, UploadAuth::Registry));
                 };
-                fresh.insert(value)
+                match discovered {
+                    Discovery::Granted(value) => Some(value),
+                    Discovery::Bearer(challenge) => {
+                        match self
+                            .tokens
+                            .lock_push_refresh(image, generation, &challenge)
+                            .await
+                        {
+                            Err((Some(value), _))
+                                if value.challenge.as_ref() == Some(&challenge) =>
+                            {
+                                current = Some(value);
+                                None
+                            }
+                            lock => {
+                                // If the slot changed, the pre-ping generation still
+                                // governs publication of this private exchange.
+                                guard = lock.ok();
+                                Some(self.exchange_bearer(image, &auth, op, challenge).await?)
+                            }
+                        }
+                    }
+                }
             };
-            // Wait only for a fresh grant that could become reusable.
-            let discovery = (current.is_none() && grant.live()).then_some(public_until);
+            let reusable = fresh.as_ref().is_some_and(TokenCacheValue::live);
+            let discovery = reusable.then_some(public_until);
+            let guard = guard.filter(|_| reusable);
+            let grant = current
+                .as_deref()
+                .or(fresh.as_ref())
+                .expect("cached or discovered grant");
             drop(response);
             let result = retry.apply_token(&grant.token)?.send().await?;
             let session = replay.upload_auth(result.status(), Some(grant));
             if let Replay::BeginUpload(pending) | Replay::Manifest(pending) = replay {
                 *pending = fresh.map(|value| PendingGrant::Private {
-                    generation,
-                    value,
+                    refresh: UploadRefresh {
+                        generation,
+                        value,
+                        guard,
+                    },
                     discovery,
                 });
             }
@@ -510,11 +528,14 @@ impl Client {
                     match replay {
                         Replay::BeginUpload(pending) | Replay::Manifest(pending) => {
                             *pending = Some(PendingGrant::Private {
-                                generation,
-                                value: TokenCacheValue::new(
-                                    token,
-                                    self.tokens.default_expiration_secs,
-                                ),
+                                refresh: UploadRefresh {
+                                    generation,
+                                    value: TokenCacheValue::new(
+                                        token,
+                                        self.tokens.default_expiration_secs,
+                                    ),
+                                    guard: None,
+                                },
                                 discovery: None,
                             });
                         }
@@ -527,30 +548,43 @@ impl Client {
                 drop(response);
                 // Only the exchange is shared. Each waiter validates its own
                 // challenge and replays its own resource request at most once.
-                let flight = self
-                    .tokens
-                    .grant_flight(image, op, cached.as_ref(), &challenge)
-                    .await;
-                let mut initiator = false;
-                let grant = flight
-                    .get_or_init(|| async {
-                        initiator = true;
-                        self.exchange_bearer(image, &auth, op, challenge.clone())
-                            .await
-                            .map(Arc::new)
-                            .map_err(Arc::new)
-                    })
-                    .await
-                    .as_ref()
-                    .map_err(pull_auth::exchange_error)?;
-                let value = if !initiator && !grant.live() {
-                    Arc::new(
-                        self.exchange_bearer(image, &auth, op, challenge.clone())
-                            .await
-                            .map_err(pull_auth::refresh_error)?,
-                    )
-                } else {
-                    grant.clone()
+                let (flight, value) = loop {
+                    let flight = self
+                        .tokens
+                        .grant_flight(image, op, cached.as_ref(), &challenge)
+                        .await;
+                    let mut initiator = false;
+                    let grant = flight
+                        .result
+                        .get_or_init(|| async {
+                            initiator = true;
+                            self.exchange_bearer(image, &auth, op, challenge.clone())
+                                .await
+                                .map(Arc::new)
+                                .map_err(Arc::new)
+                        })
+                        .await
+                        .as_ref()
+                        .map_err(pull_auth::exchange_error)?;
+                    let live = grant.live();
+                    if !live && op == RegistryOperation::Push {
+                        flight.release_push();
+                        if !initiator {
+                            // A non-reusable grant belongs to the initiating replay.
+                            // Compete for the next push exchange like any other waiter.
+                            continue;
+                        }
+                    }
+                    let value = if !initiator && !live {
+                        Arc::new(
+                            self.exchange_bearer(image, &auth, op, challenge.clone())
+                                .await
+                                .map_err(pull_auth::refresh_error)?,
+                        )
+                    } else {
+                        grant.clone()
+                    };
+                    break (flight, value);
                 };
                 let result = retry.apply_token(&value.token)?.send().await?;
                 if result.status().is_success() {
@@ -997,6 +1031,23 @@ impl Client {
         authentication: &RegistryAuth,
         operation: RegistryOperation,
     ) -> Result<Option<TokenCacheValue>> {
+        match self.discover_registry(image, authentication).await? {
+            Some(Discovery::Granted(value)) => Ok(Some(value)),
+            Some(Discovery::Bearer(challenge)) => self
+                .exchange_bearer(image, authentication, operation, challenge)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    // Reactive push discovery joins the matching push lock only after
+    // validating the ping's challenge. Explicit authentication stays separate.
+    async fn discover_registry(
+        &self,
+        image: &Reference,
+        authentication: &RegistryAuth,
+    ) -> Result<Option<Discovery>> {
         debug!("Authorizing for image: {:?}", image);
         // The version request will tell us where to go.
         let url = format!(
@@ -1007,12 +1058,12 @@ impl Client {
         debug!(?url);
 
         if let RegistryAuth::Bearer(token) = authentication {
-            return Ok(Some(TokenCacheValue::new(
+            return Ok(Some(Discovery::Granted(TokenCacheValue::new(
                 RegistryTokenType::Bearer(RegistryToken::Token {
                     token: token.clone(),
                 }),
                 self.tokens.default_expiration_secs,
-            )));
+            ))));
         }
 
         let request = self.request(Method::GET, &url)?;
@@ -1031,10 +1082,10 @@ impl Client {
             Some(pull_auth::Challenge::Bearer(challenge)) => challenge,
             Some(pull_auth::Challenge::Basic) => {
                 if let RegistryAuth::Basic(username, password) = authentication {
-                    return Ok(Some(TokenCacheValue::new(
+                    return Ok(Some(Discovery::Granted(TokenCacheValue::new(
                         RegistryTokenType::Basic(username.to_string(), password.to_string()),
                         self.tokens.default_expiration_secs,
-                    )));
+                    ))));
                 }
                 return Err(OciDistributionError::AuthenticationFailure {
                     status: res.status().as_u16(),
@@ -1048,11 +1099,7 @@ impl Client {
                 })
             }
         };
-        drop(res);
-
-        self.exchange_bearer(image, authentication, operation, challenge)
-            .await
-            .map(Some)
+        Ok(Some(Discovery::Bearer(challenge)))
     }
 
     async fn exchange_bearer(
@@ -2706,8 +2753,9 @@ impl<'a> RequestBuilderWrapper<'a> {
             return Ok((self, None));
         }
         let tokens = &self.client.tokens;
+        let mut snapshot = tokens.snapshot_with_generation(image, op).await;
         let (generation, guard) = loop {
-            let (cached, generation) = tokens.snapshot_with_generation(image, op).await;
+            let (cached, generation) = snapshot;
             if let Some(grant) = cached {
                 if grant.challenge.as_ref() == Some(challenge) {
                     return Ok((self.apply_token(&grant.token)?, None));
@@ -2715,13 +2763,10 @@ impl<'a> RequestBuilderWrapper<'a> {
                 // An incompatible live grant occupies the slot. Refresh privately.
                 break (generation, None);
             }
-            if let Some(guard) = tokens
-                .lock_upload_refresh(image, generation, challenge)
-                .await
-            {
-                break (generation, Some(guard));
+            match tokens.lock_push_refresh(image, generation, challenge).await {
+                Ok(guard) => break (generation, Some(guard)),
+                Err(observed) => snapshot = observed,
             }
-            // Publication changed the generation while we waited. Read it again.
         };
         let auth = self
             .client
@@ -3683,6 +3728,137 @@ mod test {
             &current,
             &client.tokens.snapshot(&image, op).await.unwrap()
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn matching_push_paths_wait_only_for_a_reusable_exchange() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let image: Reference = "registry.example/cache:latest".parse()?;
+        let op = RegistryOperation::Push;
+        for (ttl, cancel) in [(60, false), (60, true), (0, false)] {
+            for first in 0..3 {
+                let exchanges = Arc::new(AtomicUsize::new(0));
+                let sends = Arc::new(AtomicUsize::new(0));
+                let client = Client::new_with_transport(ClientConfig::default(), {
+                    let exchanges = exchanges.clone();
+                    let sends = sends.clone();
+                    tower::service_fn(move |req: transport::Request| {
+                        let exchanges = exchanges.clone();
+                        let sends = sends.clone();
+                        async move {
+                            let reply = http::Response::builder()
+                                .extension(transport::EffectiveUrl(req.uri().clone()));
+                            let bearer = r#"Bearer realm="https://registry.example/token""#;
+                            let response = match req.uri().path() {
+                                "/token" => {
+                                    let n = exchanges.fetch_add(1, Relaxed);
+                                    reply.body(transport::Body::from(format!(
+                                        r#"{{"token":"fresh-{n}","expires_in":{ttl}}}"#
+                                    )))
+                                }
+                                "/v2/" => reply
+                                    .status(401)
+                                    .header(WWW_AUTHENTICATE, bearer)
+                                    .body(transport::Body::empty()),
+                                _ if !req.headers().contains_key(AUTHORIZATION) => {
+                                    let mut reply = reply.status(401);
+                                    if req.method() == Method::POST {
+                                        reply = reply.header(WWW_AUTHENTICATE, bearer);
+                                    }
+                                    reply.body(transport::Body::empty())
+                                }
+                                path => {
+                                    let n = sends.fetch_add(1, Relaxed);
+                                    let id = if ttl == 0 {
+                                        n
+                                    } else {
+                                        usize::from(cancel && n != 0)
+                                    };
+                                    assert_eq!(
+                                        req.headers()[AUTHORIZATION],
+                                        format!("Bearer fresh-{id}")
+                                    );
+                                    let status = if req.method() == Method::POST {
+                                        202
+                                    } else {
+                                        201
+                                    };
+                                    if path == "/upload" {
+                                        assert_eq!(
+                                            transport::collect(req.into_body()).await.unwrap(),
+                                            "{}"
+                                        );
+                                    }
+                                    tokio::task::yield_now().await;
+                                    reply
+                                        .status(status)
+                                        .header(LOCATION, "/blob")
+                                        .body(transport::Body::empty())
+                                }
+                            };
+                            Ok::<_, Infallible>(response.unwrap())
+                        }
+                    })
+                });
+                assert!(client.try_bind_auth(image.resolve_registry(), &RegistryAuth::Anonymous));
+                let session = UploadAuth::Bearer(BearerChallenge {
+                    realm: "https://registry.example/token".into(),
+                    service: None,
+                });
+                let publish = |route| {
+                    let client = &client;
+                    let image = &image;
+                    let session = &session;
+                    async move {
+                        match route {
+                            0 => {
+                                client.begin_upload(image).await?;
+                            }
+                            1 => {
+                                client
+                                    .push_manifest_raw(image, "{}", "application/json".parse()?)
+                                    .await?;
+                            }
+                            _ => {
+                                let body = stream::once(async { Ok(Bytes::from_static(b"{}")) });
+                                client
+                                    .push_stream_monolithically(
+                                        "https://registry.example/upload".parse()?,
+                                        session,
+                                        image,
+                                        body,
+                                        2,
+                                        EMPTY_JSON_DIGEST,
+                                    )
+                                    .await?;
+                            }
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    }
+                };
+                let mut a = Box::pin(publish(first));
+                let mut b = pin!(publish((first + 1) % 3));
+                let mut c = pin!(publish((first + 2) % 3));
+                assert!(futures_util::poll!(&mut a).is_pending());
+                assert!(futures_util::poll!(&mut b).is_pending());
+                assert!(futures_util::poll!(&mut c).is_pending());
+                assert!(client.tokens.snapshot(&image, op).await.is_none());
+                let initial = if ttl == 0 { 3 } else { 1 };
+                assert_eq!(exchanges.load(Relaxed), initial);
+                assert_eq!(sends.load(Relaxed), initial);
+                if cancel {
+                    drop(a);
+                } else {
+                    a.await?;
+                }
+                tokio::try_join!(b, c)?;
+                assert_eq!(exchanges.load(Relaxed), initial + usize::from(cancel));
+                assert_eq!(sends.load(Relaxed), 3);
+                assert_eq!(client.tokens.snapshot(&image, op).await.is_some(), ttl > 0);
+            }
+        }
         Ok(())
     }
 

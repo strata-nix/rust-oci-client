@@ -188,7 +188,19 @@ impl TokenCacheValue {
     }
 }
 
-pub(crate) type GrantFlight = OnceCell<Result<Arc<TokenCacheValue>, Arc<OciDistributionError>>>;
+#[derive(Default)]
+pub(crate) struct GrantFlight {
+    pub(crate) result: OnceCell<Result<Arc<TokenCacheValue>, Arc<OciDistributionError>>>,
+    // Direct replays share their flight. Other push paths must wait for the
+    // first accepted replay or for all owners of the flight to go away.
+    push: std::sync::Mutex<Option<OwnedMutexGuard<()>>>,
+}
+
+impl GrantFlight {
+    pub(crate) fn release_push(&self) {
+        self.push.lock().unwrap().take();
+    }
+}
 
 #[derive(Default)]
 struct Slot {
@@ -199,15 +211,35 @@ struct Slot {
     // Only active requests own a flight. Cancellation or refusal never
     // leaves a failed future or a credential in the cache.
     flights: Vec<(BearerChallenge, Weak<GrantFlight>)>,
-    // Upload bodies wait for acceptance without joining resource or discovery flights.
-    upload_refreshes: Vec<(BearerChallenge, Weak<Mutex<()>>)>,
+    // One owner per matching push challenge until validated acceptance.
+    push_refreshes: Vec<(BearerChallenge, Weak<Mutex<()>>)>,
 }
 
 impl Slot {
     fn replace(&mut self, value: Option<Arc<TokenCacheValue>>) {
         self.generation = self.generation.wrapping_add(1);
-        self.upload_refreshes.clear();
+        self.push_refreshes.clear();
         self.cached = value;
+    }
+
+    fn try_push_lock(
+        &mut self,
+        challenge: &BearerChallenge,
+    ) -> Result<OwnedMutexGuard<()>, Arc<Mutex<()>>> {
+        self.push_refreshes
+            .retain(|(_, lock)| lock.strong_count() > 0);
+        if let Some(lock) = self
+            .push_refreshes
+            .iter()
+            .find(|(key, _)| key == challenge)
+            .and_then(|(_, lock)| lock.upgrade())
+        {
+            return lock.clone().try_lock_owned().map_err(|_| lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        self.push_refreshes
+            .push((challenge.clone(), Arc::downgrade(&lock)));
+        Ok(lock.try_lock_owned().expect("new push lock"))
     }
 
     fn current(&self) -> Option<&Arc<TokenCacheValue>> {
@@ -299,38 +331,34 @@ impl TokenCache {
             .unwrap_or_default()
     }
 
-    // A changed generation sends the caller back to the live-grant lookup.
-    pub(crate) async fn lock_upload_refresh(
+    // Return the snapshot that detected a changed generation. A waiter
+    // can immediately use a matching live grant without looking it up twice.
+    pub(crate) async fn lock_push_refresh(
         &self,
         reference: &Reference,
         generation: u64,
         challenge: &BearerChallenge,
-    ) -> Option<OwnedMutexGuard<()>> {
+    ) -> Result<OwnedMutexGuard<()>, (Option<Arc<TokenCacheValue>>, u64)> {
         let key = TokenCacheKey::new(reference, RegistryOperation::Push);
         let mut tokens = self.tokens.write().await;
         let slot = tokens.entry(key).or_default();
         if slot.generation != generation {
-            return None;
+            return Err((slot.current().cloned(), slot.generation));
         }
-        slot.upload_refreshes
-            .retain(|(_, lock)| lock.strong_count() > 0);
-        if let Some(lock) = slot
-            .upload_refreshes
-            .iter()
-            .find(|(key, _)| key == challenge)
-            .and_then(|(_, lock)| lock.upgrade())
-        {
-            drop(tokens);
-            let guard = lock.lock_owned().await;
-            let (_, current) = self
-                .snapshot_with_generation(reference, RegistryOperation::Push)
-                .await;
-            return (current == generation).then_some(guard);
+        let lock = match slot.try_push_lock(challenge) {
+            Ok(guard) => return Ok(guard),
+            Err(lock) => lock,
+        };
+        drop(tokens);
+        let guard = lock.lock_owned().await;
+        let snapshot = self
+            .snapshot_with_generation(reference, RegistryOperation::Push)
+            .await;
+        if snapshot.1 == generation {
+            Ok(guard)
+        } else {
+            Err(snapshot)
         }
-        let lock = Arc::new(Mutex::new(()));
-        slot.upload_refreshes
-            .push((challenge.clone(), Arc::downgrade(&lock)));
-        Some(lock.try_lock_owned().expect("new upload refresh lock"))
     }
 
     pub(crate) async fn accept_upload(
@@ -368,35 +396,68 @@ impl TokenCache {
         rejected: Option<&Arc<TokenCacheValue>>,
         challenge: &BearerChallenge,
     ) -> Arc<GrantFlight> {
-        let mut tokens = self.tokens.write().await;
-        let slot = tokens.entry(TokenCacheKey::new(reference, op)).or_default();
-        if let Some(current) = slot.current() {
-            if rejected.is_some_and(|old| Arc::ptr_eq(current, old)) {
-                slot.replace(None);
-            } else if current.challenge.as_ref() == Some(challenge) {
-                // An earlier 401 arrived after another reader already refreshed.
-                return Arc::new(OnceCell::new_with(Some(Ok(current.clone()))));
+        let mut waited = None;
+        loop {
+            let mut tokens = self.tokens.write().await;
+            let slot = tokens.entry(TokenCacheKey::new(reference, op)).or_default();
+            if let Some(current) = slot.current() {
+                if rejected.is_some_and(|old| Arc::ptr_eq(current, old)) {
+                    slot.replace(None);
+                } else if current.challenge.as_ref() == Some(challenge) {
+                    // An earlier 401 arrived after another reader already refreshed.
+                    return Arc::new(GrantFlight {
+                        result: OnceCell::new_with(Some(Ok(current.clone()))),
+                        ..Default::default()
+                    });
+                }
             }
-        }
-        let now = now_epoch_secs();
-        slot.flights.retain(|(_, weak)| {
-            let Some(flight) = weak.upgrade() else {
-                return false;
+            let now = now_epoch_secs();
+            slot.flights.retain(|(_, weak)| {
+                let Some(flight) = weak.upgrade() else {
+                    return false;
+                };
+                if matches!(flight.result.get(), Some(Ok(value)) if now >= value.expiration) {
+                    if op == RegistryOperation::Push {
+                        flight.release_push();
+                    }
+                    return false;
+                }
+                true
+            });
+            if let Some(flight) = slot
+                .flights
+                .iter()
+                .find(|(key, _)| key == challenge)
+                .and_then(|(_, weak)| weak.upgrade())
+            {
+                return flight;
+            }
+            // Direct replays may join each other above. Only a new push flight
+            // competes with discovery and bodies for the empty generation.
+            let push = if op == RegistryOperation::Push && slot.current().is_none() {
+                Some(match waited.take() {
+                    Some((generation, guard)) if generation == slot.generation => guard,
+                    _ => match slot.try_push_lock(challenge) {
+                        Ok(guard) => guard,
+                        Err(lock) => {
+                            let generation = slot.generation;
+                            drop(tokens);
+                            waited = Some((generation, lock.lock_owned().await));
+                            continue;
+                        }
+                    },
+                })
+            } else {
+                None
             };
-            !matches!(flight.get(), Some(Ok(value)) if now >= value.expiration)
-        });
-        if let Some(flight) = slot
-            .flights
-            .iter()
-            .find(|(key, _)| key == challenge)
-            .and_then(|(_, weak)| weak.upgrade())
-        {
+            let flight = Arc::new(GrantFlight {
+                push: std::sync::Mutex::new(push),
+                ..Default::default()
+            });
+            slot.flights
+                .push((challenge.clone(), Arc::downgrade(&flight)));
             return flight;
         }
-        let flight = Arc::new(OnceCell::new());
-        slot.flights
-            .push((challenge.clone(), Arc::downgrade(&flight)));
-        flight
     }
 
     pub(crate) async fn accept_grant(
@@ -407,6 +468,10 @@ impl TokenCache {
         value: Arc<TokenCacheValue>,
     ) {
         let mut tokens = self.tokens.write().await;
+        // Waiters recheck the slot under this same cache lock.
+        if op == RegistryOperation::Push {
+            flight.release_push();
+        }
         // A nonlive replay leaves the generation available to a waiter
         // that successfully refreshes it. Check expiry under the lock.
         if !value.live() {
@@ -633,17 +698,16 @@ mod tests {
             service: Some("other".into()),
             ..challenge.clone()
         };
-        let first = cache
-            .lock_upload_refresh(&image, 0, &challenge)
-            .await
-            .unwrap();
-        let mut waiter = std::pin::pin!(cache.lock_upload_refresh(&image, 0, &challenge));
+        let Ok(first) = cache.lock_push_refresh(&image, 0, &challenge).await else {
+            panic!("expected a new push lock");
+        };
+        let mut waiter = std::pin::pin!(cache.lock_push_refresh(&image, 0, &challenge));
         assert!(futures_util::poll!(&mut waiter).is_pending());
         for (reference, key) in [(&other, &challenge), (&image, &other_service)] {
-            let mut independent = std::pin::pin!(cache.lock_upload_refresh(reference, 0, key));
+            let mut independent = std::pin::pin!(cache.lock_push_refresh(reference, 0, key));
             assert!(matches!(
                 futures_util::poll!(&mut independent),
-                std::task::Poll::Ready(Some(_))
+                std::task::Poll::Ready(Ok(_))
             ));
         }
         let newer =
@@ -652,11 +716,39 @@ mod tests {
         let op = RegistryOperation::Push;
         let accepted = cache.store(&image, op, newer).await;
         drop(first);
-        assert!(waiter.await.is_none());
+        let (observed, generation) = waiter.await.unwrap_err();
+        assert_eq!(generation, 1);
+        assert!(Arc::ptr_eq(&accepted, &observed.unwrap()));
         assert!(Arc::ptr_eq(
             &accepted,
             &cache.snapshot(&image, op).await.unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn upload_refresh_can_use_the_first_accepted_direct_replay() {
+        let cache = TokenCache::new(60);
+        let image: Reference = "registry.example/cache:latest".parse().unwrap();
+        let op = RegistryOperation::Push;
+        let challenge = BearerChallenge {
+            realm: "https://registry.example/token".into(),
+            service: None,
+        };
+        let first = cache.grant_flight(&image, op, None, &challenge).await;
+        let second = cache.grant_flight(&image, op, None, &challenge).await;
+        assert!(Arc::ptr_eq(&first, &second));
+        let mut waiter = std::pin::pin!(cache.lock_push_refresh(&image, 0, &challenge));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        let value = Arc::new(
+            TokenCacheValue::grant(br#"{"token":"fresh"}"#, 60, now_secs(), challenge.clone())
+                .unwrap(),
+        );
+        cache.accept_grant(&image, op, &first, value.clone()).await;
+        let (observed, generation) = waiter.await.unwrap_err();
+        assert_eq!(generation, 1);
+        assert!(Arc::ptr_eq(&value, &observed.unwrap()));
+        cache.accept_grant(&image, op, &second, value).await;
+        assert_eq!(cache.snapshot_with_generation(&image, op).await.1, 1);
     }
 
     #[tokio::test]
