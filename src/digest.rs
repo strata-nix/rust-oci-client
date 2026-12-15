@@ -4,7 +4,7 @@ use http::HeaderMap;
 use sha2::Digest as _;
 use std::fmt::{Display, Formatter};
 
-use crate::sha256_digest;
+use crate::{manifest::OciImageManifest, sha256_digest};
 
 pub const DOCKER_DIGEST_HEADER: &str = "Docker-Content-Digest";
 
@@ -62,23 +62,116 @@ impl<'a> Digest<'a> {
         Ok(Self { algorithm, digest })
     }
 
-    fn validated(value: &'a str) -> Result<Self> {
-        let parsed = Self::new(value)?;
-        let length = match parsed.algorithm {
-            "sha256" => 64,
-            "sha384" => 96,
-            "sha512" => 128,
-            other => return Err(DigestError::UnsupportedAlgorithm(other.into())),
-        };
-        if parsed.digest.len() != length
-            || !parsed
-                .digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
+    fn supported_algorithm(&self) -> Result<Algorithm> {
+        match self.algorithm {
+            "sha256" => Ok(Algorithm::Sha256),
+            "sha384" => Ok(Algorithm::Sha384),
+            "sha512" => Ok(Algorithm::Sha512),
+            other => Err(DigestError::UnsupportedAlgorithm(other.into())),
+        }
+    }
+
+    fn validate(&self) -> Result<Algorithm> {
+        let algorithm = self.supported_algorithm()?;
+        if !algorithm.valid_encoding(self.digest) {
             return Err(DigestError::InvalidEncoding);
         }
-        Ok(parsed)
+        Ok(algorithm)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Algorithm {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Algorithm {
+    fn valid_encoding(self, hex: &str) -> bool {
+        let length = match self {
+            Self::Sha256 => 64,
+            Self::Sha384 => 96,
+            Self::Sha512 => 128,
+        };
+        hex.len() == length
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+
+    fn digester(self) -> Digester {
+        match self {
+            Self::Sha256 => Digester::Sha256(sha2::Sha256::new()),
+            Self::Sha384 => Digester::Sha384(sha2::Sha384::new()),
+            Self::Sha512 => Digester::Sha512(sha2::Sha512::new()),
+        }
+    }
+}
+
+/// A supported, canonically encoded blob digest borrowed from its owner.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedDigest<'a>(&'a str, Algorithm);
+
+impl<'a> ExpectedDigest<'a> {
+    /// Validate an expected SHA-256, SHA-384 or SHA-512 digest.
+    pub fn new(value: &'a str) -> Result<Self> {
+        Ok(Self(value, Digest::new(value)?.validate()?))
+    }
+
+    /// Admit only canonical SHA-256 blob identities.
+    pub fn sha256(value: &'a str) -> Option<Self> {
+        let hex = value.strip_prefix("sha256:")?;
+        Algorithm::Sha256
+            .valid_encoding(hex)
+            .then_some(Self(value, Algorithm::Sha256))
+    }
+
+    pub(crate) fn digester(self) -> Digester {
+        self.1.digester()
+    }
+
+    pub(crate) fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+/// An immutable manifest with known sizes and canonical SHA-256 config and layer digests.
+#[derive(Debug)]
+pub struct Sha256Manifest(OciImageManifest);
+
+impl Sha256Manifest {
+    /// Check each descriptor once before exposing borrowed blob identities.
+    pub fn new(manifest: OciImageManifest) -> Option<Self> {
+        for d in std::iter::once(&manifest.config).chain(&manifest.layers) {
+            if d.size < 0 {
+                return None;
+            }
+            ExpectedDigest::sha256(&d.digest)?;
+        }
+        Some(Self(manifest))
+    }
+
+    /// Borrow the original manifest without permitting descriptor changes.
+    pub fn manifest(&self) -> &OciImageManifest {
+        &self.0
+    }
+
+    /// Recover the original, mutable manifest, consuming the validation guarantee.
+    pub fn into_inner(self) -> OciImageManifest {
+        self.0
+    }
+
+    /// Return the validated config identity and byte count.
+    pub fn config(&self) -> (ExpectedDigest<'_>, u64) {
+        let d = &self.0.config;
+        (ExpectedDigest(&d.digest, Algorithm::Sha256), d.size as u64)
+    }
+
+    /// Return the validated layer identity and byte count, if present.
+    pub fn layer(&self, index: usize) -> Option<(ExpectedDigest<'_>, u64)> {
+        let d = self.0.layers.get(index)?;
+        Some((ExpectedDigest(&d.digest, Algorithm::Sha256), d.size as u64))
     }
 }
 
@@ -93,21 +186,8 @@ pub(crate) enum Digester {
 }
 
 impl Digester {
-    pub fn for_expected_digest(digest: &str) -> Result<Self> {
-        Self::for_algorithm(Digest::validated(digest)?.algorithm)
-    }
-
     pub fn new(digest: &str) -> Result<Self> {
-        Self::for_algorithm(Digest::new(digest)?.algorithm)
-    }
-
-    fn for_algorithm(algorithm: &str) -> Result<Self> {
-        match algorithm {
-            "sha256" => Ok(Digester::Sha256(sha2::Sha256::new())),
-            "sha384" => Ok(Digester::Sha384(sha2::Sha384::new())),
-            "sha512" => Ok(Digester::Sha512(sha2::Sha512::new())),
-            other => Err(DigestError::UnsupportedAlgorithm(other.into())),
-        }
+        Ok(Digest::new(digest)?.supported_algorithm()?.digester())
     }
 
     pub fn update(&mut self, data: impl AsRef<[u8]>) {
@@ -140,7 +220,8 @@ pub(crate) fn digest_headers<'a>(
         if value.is_empty() {
             continue;
         }
-        let parsed = Digest::validated(value)?;
+        let parsed = Digest::new(value)?;
+        parsed.validate()?;
         let same_algorithm = |other: &&str| {
             other
                 .split_once(':')
@@ -174,38 +255,33 @@ pub(crate) fn digest_headers<'a>(
     Ok(values.into_iter().flatten())
 }
 
-/// Verify headers in wire order before the layer at EOF. A differing
-/// claim for the layer algorithm shares its hash, but still gets checked.
+/// A range exposes the first distinct claim for later whole-blob verification.
+/// Preserve the supported-algorithm requirement without hashing a suffix.
+pub(crate) fn partial_blob_header(headers: &HeaderMap, layer: &str) -> Result<Option<String>> {
+    let mut claims = digest_headers(headers, None)?;
+    Digest::new(layer)?.supported_algorithm()?;
+    Ok(claims.find(|value| *value != layer).map(str::to_owned))
+}
+
+/// Only independent header algorithms need their own hash at EOF.
 pub(crate) struct BlobDigests {
     layer: Digester,
     expected: String,
-    headers: Vec<(Option<Digester>, String)>,
+    headers: Vec<(Digester, String)>,
 }
 
 impl BlobDigests {
-    pub fn new(headers: &HeaderMap, layer: String) -> Result<Self> {
-        Self::from_claims(layer, digest_headers(headers, None)?)
-    }
-
-    pub(crate) fn from_claims<'a>(
-        expected: String,
-        claims: impl IntoIterator<Item = &'a str>,
-    ) -> Result<Self> {
-        let algorithm = Digest::new(&expected)?.algorithm;
-        let layer = Digester::for_algorithm(algorithm)?;
+    pub fn new(headers: &HeaderMap, expected: ExpectedDigest<'_>) -> Result<Self> {
+        let claims = digest_headers(headers, Some(expected.as_str()))?;
         let mut headers = Vec::new();
         for value in claims {
-            if value != expected {
-                let header_algorithm = Digest::new(value)?.algorithm;
-                let digester = (header_algorithm != algorithm)
-                    .then(|| Digester::for_algorithm(header_algorithm))
-                    .transpose()?;
-                headers.push((digester, value.to_owned()));
+            if value != expected.as_str() {
+                headers.push((Digester::new(value)?, value.to_owned()));
             }
         }
         Ok(Self {
-            layer,
-            expected,
+            layer: expected.digester(),
+            expected: expected.as_str().to_owned(),
             headers,
         })
     }
@@ -217,24 +293,21 @@ impl BlobDigests {
     pub fn update(&mut self, data: &[u8]) {
         self.layer.update(data);
         for (digester, _) in &mut self.headers {
-            if let Some(digester) = digester {
-                digester.update(data);
-            }
+            digester.update(data);
         }
     }
 
     pub fn verify(&mut self) -> Result<()> {
-        let layer = self.layer.finalize();
         for (digester, expected) in &mut self.headers {
-            let digest = digester.as_mut().map(Digester::finalize);
-            let actual = digest.as_ref().unwrap_or(&layer);
-            if actual != expected {
+            let actual = digester.finalize();
+            if actual != *expected {
                 return Err(DigestError::VerificationError {
                     expected: expected.clone(),
-                    actual: actual.clone(),
+                    actual,
                 });
             }
         }
+        let layer = self.layer.finalize();
         if layer != self.expected {
             return Err(DigestError::VerificationError {
                 expected: self.expected.clone(),
@@ -318,15 +391,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             [&alt, &sha]
         );
-        let checks = BlobDigests::new(&headers, sha.clone()).unwrap();
+        let mut checks = BlobDigests::new(&headers, ExpectedDigest::new(&sha).unwrap()).unwrap();
         assert_eq!(checks.headers.len(), 1);
-        assert!(checks.headers[0].0.is_some());
-        let mut checks = BlobDigests::new(&headers, sha256_digest(b"other")).unwrap();
-        assert_eq!(checks.headers.len(), 2);
-        assert!(checks.headers[1].0.is_none());
         checks.update(b"manifest");
+        checks.verify().unwrap();
+        let other = sha256_digest(b"other");
         assert!(
-            matches!(checks.verify(), Err(DigestError::VerificationError { expected, actual })
+            matches!(BlobDigests::new(&headers, ExpectedDigest::new(&other).unwrap()), Err(DigestError::VerificationError { expected, actual })
             if expected == sha256_digest(b"other") && actual == sha)
         );
         headers.append(

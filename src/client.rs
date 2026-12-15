@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use futures_util::{future, Stream};
 use http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE,
@@ -27,9 +27,10 @@ use tracing::{debug, warn};
 use url::Url;
 
 pub use crate::blob::*;
+pub use crate::digest::{ExpectedDigest, Sha256Manifest};
 pub use crate::types::*;
 
-use crate::digest::{digest_headers, validate_digest, BlobDigests, Digester};
+use crate::digest::{digest_headers, partial_blob_header, validate_digest, BlobDigests, Digester};
 use crate::errors::*;
 use crate::manifest::{
     ImageIndexEntry, OciImageIndex, OciImageManifest, OciManifest, Versioned,
@@ -1498,16 +1499,9 @@ impl Client {
         layer: impl AsLayerDescriptor,
         out: T,
     ) -> Result<()> {
-        let (response, url) = self.pull_blob_response(image, &layer, None, None).await?;
-
-        if !response.status().is_success() {
-            return Err(response_error(response, &url).await);
-        }
-        let mut digests = BlobDigests::new(
-            response.headers(),
-            layer.as_layer_descriptor().digest.to_string(),
-        )?;
-
+        let (response, mut digests) = self
+            .pull_full_blob(image, layer.as_layer_descriptor())
+            .await?;
         let mut stream = response.into_body().into_data_stream();
 
         let mut out = pin!(out);
@@ -1559,8 +1553,24 @@ impl Client {
         image: &Reference,
         layer: impl AsLayerDescriptor,
     ) -> Result<SizedStream> {
-        let (response, url) = self.pull_blob_response(image, &layer, None, None).await?;
-        stream_from_response(response, &url, layer, true).await
+        let (response, digests) = self
+            .pull_full_blob(image, layer.as_layer_descriptor())
+            .await?;
+        Ok(verified_blob_stream(response, digests))
+    }
+
+    async fn pull_full_blob(
+        &self,
+        image: &Reference,
+        layer: LayerDescriptor<'_>,
+    ) -> Result<(transport::Response, BlobDigests)> {
+        let expected = ExpectedDigest::new(layer.digest)?;
+        let (response, url) = self.pull_blob_response(image, layer, None, None).await?;
+        if !response.status().is_success() {
+            return Err(response_error(response, &url).await);
+        }
+        let digests = BlobDigests::new(response.headers(), expected)?;
+        Ok((response, digests))
     }
 
     /// Stream a single layer from an OCI registry starting with a byte offset. This can be used to
@@ -1579,35 +1589,32 @@ impl Client {
         offset: u64,
         length: Option<u64>,
     ) -> Result<BlobResponse> {
+        let layer = layer.as_layer_descriptor();
+        let digest = layer.digest;
         let (response, url) = self
-            .pull_blob_response(image, &layer, Some(offset), length)
+            .pull_blob_response(image, layer, Some(offset), length)
             .await?;
-
-        let status = response.status();
-        match status {
-            StatusCode::OK => Ok(BlobResponse::Full(
-                stream_from_response(response, &url, &layer, true).await?,
-            )),
-            StatusCode::PARTIAL_CONTENT => Ok(BlobResponse::Partial(
-                stream_from_response(response, &url, &layer, false).await?,
-            )),
+        match response.status() {
+            StatusCode::OK => {
+                let digests = BlobDigests::new(response.headers(), ExpectedDigest::new(digest)?)?;
+                Ok(BlobResponse::Full(verified_blob_stream(response, digests)))
+            }
+            StatusCode::PARTIAL_CONTENT => {
+                let header = partial_blob_header(response.headers(), digest)?;
+                Ok(BlobResponse::Partial(blob_stream(response, header)))
+            }
             _ => Err(response_error(response, &url).await),
         }
     }
 
-    /// Pull a single layer from an OCI registry.
-    ///
-    /// Returns the response and the URL that the response came from. This URL
-    /// is the blob URL of the registry, or one of the alternate URLs of the
-    /// layer.
+    /// Retrieve the descriptor from the registry or one of its alternate URLs.
     async fn pull_blob_response(
         &self,
         image: &Reference,
-        layer: impl AsLayerDescriptor,
+        layer: LayerDescriptor<'_>,
         offset: Option<u64>,
         length: Option<u64>,
     ) -> Result<(transport::Response, String)> {
-        let layer = layer.as_layer_descriptor();
         let range = match (offset, length) {
             (Some(offset), Some(length)) => {
                 let end = (offset + length).saturating_sub(1);
@@ -2445,41 +2452,29 @@ fn empty_image_index() -> OciImageIndex {
     }
 }
 
-/// Converts a response into a stream
-///
-/// `url` is the URL that the response came from. The function uses it only in
-/// error messages.
-async fn stream_from_response(
-    response: transport::Response,
-    url: &str,
-    layer: impl AsLayerDescriptor,
-    verify: bool,
-) -> Result<SizedStream> {
-    if !response.status().is_success() {
-        return Err(response_error(response, url).await);
-    }
+fn verified_blob_stream(response: transport::Response, digests: BlobDigests) -> SizedStream {
+    let mut blob = blob_stream(response, digests.first_header().map(str::to_owned));
+    blob.stream = VerifyingStream::new(blob.stream, digests).boxed();
+    blob
+}
+
+fn blob_stream(response: transport::Response, digest_header_value: Option<String>) -> SizedStream {
     let headers = response.headers();
     let content_length = response
         .body()
         .size_hint()
         .exact()
         .or_else(|| content_length_header(headers));
-    let digests = BlobDigests::new(headers, layer.as_layer_descriptor().digest.to_string())?;
-    let header_digest = digests.first_header().map(str::to_owned);
     let stream = response
         .into_body()
         .into_data_stream()
-        .map_err(std::io::Error::other);
-    let stream: BoxStream<'static, std::result::Result<bytes::Bytes, std::io::Error>> = if verify {
-        Box::pin(VerifyingStream::new(Box::pin(stream), digests))
-    } else {
-        Box::pin(stream)
-    };
-    Ok(SizedStream {
+        .map_err(std::io::Error::other)
+        .boxed();
+    SizedStream {
         content_length,
-        digest_header_value: header_digest,
+        digest_header_value,
         stream,
-    })
+    }
 }
 
 /// Builds a request that a [`Client`] sends through its transport.

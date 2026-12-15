@@ -8,7 +8,7 @@ use http::{
 use http_body_util::BodyExt;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use super::{response_error, Client};
+use super::{response_error, Client, ExpectedDigest};
 use crate::{
     digest::{digest_headers, DigestError, Digester},
     errors::{OciDistributionError, Result},
@@ -47,7 +47,20 @@ impl Client {
         declared_size: Option<u64>,
         out: impl AsyncWrite,
     ) -> Result<()> {
-        let mut blob = Blob::new(digest, declared_size)?;
+        self.pull_blob_once_with_digest(image, ExpectedDigest::new(digest)?, declared_size, out)
+            .await
+    }
+
+    /// Like [Client::pull_blob_once] with an already validated digest.
+    pub async fn pull_blob_once_with_digest(
+        &self,
+        image: &Reference,
+        expected: ExpectedDigest<'_>,
+        declared_size: Option<u64>,
+        out: impl AsyncWrite,
+    ) -> Result<()> {
+        let mut blob = Blob::new(expected, declared_size);
+        let digest = expected.as_str();
         let url = self.config.to_v2_blob_url(image, digest);
         let response = self.send_blob_get(image, &url, None, true).await?;
         if !response.status().is_success() {
@@ -78,6 +91,32 @@ impl Client {
         declared_size: Option<u64>,
         out: W,
         recovery: BlobRecovery,
+        wait_before_retry: Wait,
+    ) -> Result<u64>
+    where
+        W: AsyncWrite,
+        Wait: FnMut(BlobRetry) -> Waiting,
+        Waiting: Future<Output = ()>,
+    {
+        self.pull_blob_with_recovery_and_digest(
+            image,
+            ExpectedDigest::new(digest)?,
+            declared_size,
+            out,
+            recovery,
+            wait_before_retry,
+        )
+        .await
+    }
+
+    /// Like [Client::pull_blob_with_recovery] with an already validated digest.
+    pub async fn pull_blob_with_recovery_and_digest<W, Wait, Waiting>(
+        &self,
+        image: &Reference,
+        expected: ExpectedDigest<'_>,
+        declared_size: Option<u64>,
+        out: W,
+        recovery: BlobRecovery,
         mut wait_before_retry: Wait,
     ) -> Result<u64>
     where
@@ -85,7 +124,8 @@ impl Client {
         Wait: FnMut(BlobRetry) -> Waiting,
         Waiting: Future<Output = ()>,
     {
-        let mut blob = Blob::new(digest, declared_size)?;
+        let mut blob = Blob::new(expected, declared_size);
+        let digest = expected.as_str();
         let url = self.config.to_v2_blob_url(image, digest);
         let mut out = pin!(out);
         let mut range_requested = false;
@@ -259,13 +299,13 @@ struct Blob {
 }
 
 impl Blob {
-    fn new(digest: &str, declared_size: Option<u64>) -> Result<Self> {
-        Ok(Self {
+    fn new(digest: ExpectedDigest<'_>, declared_size: Option<u64>) -> Self {
+        Self {
             offset: 0,
             total: declared_size,
-            digester: Digester::for_expected_digest(digest)?,
+            digester: digest.digester(),
             header_digests: Vec::new(),
-        })
+        }
     }
 
     // A full replay must verify the prefix already delivered to the writer.

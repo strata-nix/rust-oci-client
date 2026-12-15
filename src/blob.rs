@@ -108,6 +108,15 @@ mod tests {
     use futures_util::TryStreamExt;
     use sha2::Digest as _;
 
+    fn checks(expected: &str, header: Option<&str>) -> BlobDigests {
+        use crate::digest::{ExpectedDigest, DOCKER_DIGEST_HEADER};
+        let mut headers = http::HeaderMap::new();
+        if let Some(header) = header {
+            headers.insert(DOCKER_DIGEST_HEADER, header.parse().unwrap());
+        }
+        BlobDigests::new(&headers, ExpectedDigest::new(expected).unwrap()).unwrap()
+    }
+
     #[tokio::test]
     async fn test_verifying_stream() {
         // Test with correct SHA
@@ -117,7 +126,7 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            BlobDigests::from_claims(correct_sha.to_string(), None).unwrap(),
+            checks(&correct_sha, None),
         );
         stream
             .try_collect::<Vec<_>>()
@@ -125,12 +134,12 @@ mod tests {
             .expect("Should not error with valid data");
 
         // Test with incorrect SHA
-        let incorrect_sha = "sha256:incorrect_hash";
+        let incorrect_sha = crate::sha256_digest(b"wrong");
         let stream = VerifyingStream::new(
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            BlobDigests::from_claims(incorrect_sha.to_string(), None).unwrap(),
+            checks(&incorrect_sha, None),
         );
 
         let err = stream
@@ -154,8 +163,7 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            BlobDigests::from_claims(correct_sha.to_string(), Some(correct_header_sha.as_str()))
-                .unwrap(),
+            checks(&correct_sha, Some(correct_header_sha.as_str())),
         );
         stream
             .try_collect::<Vec<_>>()
@@ -163,12 +171,12 @@ mod tests {
             .expect("Should not error with valid data");
 
         // Test with correct layer sha and wrong header sha
-        let incorrect_header_sha = "sha512:incorrect_hash";
+        let incorrect_header_sha = format!("sha512:{}", "0".repeat(128));
         let stream = VerifyingStream::new(
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            BlobDigests::from_claims(correct_sha.to_string(), Some(incorrect_header_sha)).unwrap(),
+            checks(&correct_sha, Some(&incorrect_header_sha)),
         );
 
         let err = stream
@@ -202,7 +210,7 @@ mod tests {
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            BlobDigests::from_claims(correct_sha.to_string(), None).unwrap(),
+            checks(&correct_sha, None),
         );
 
         assert!(stream.next().await.unwrap().is_ok());
@@ -223,12 +231,12 @@ mod tests {
         use futures_util::StreamExt;
 
         let data = b"Hello, world!";
-        let incorrect_sha = "sha256:incorrect_hash";
+        let incorrect_sha = crate::sha256_digest(b"wrong");
         let mut stream = VerifyingStream::new(
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            BlobDigests::from_claims(incorrect_sha.to_string(), None).unwrap(),
+            checks(&incorrect_sha, None),
         );
 
         assert!(stream.next().await.unwrap().is_ok());
@@ -262,13 +270,12 @@ mod tests {
     async fn verifying_stream_reports_the_layer_digest_when_only_the_layer_mismatches() {
         let data = b"Hello, world!";
         let header_sha = format!("sha512:{}", hex::encode(sha2::Sha512::digest(data)));
-        let wrong_layer_sha = "sha256:incorrect_hash";
+        let wrong_layer_sha = crate::sha256_digest(b"wrong");
         let stream = VerifyingStream::new(
             Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 data,
             ))])),
-            BlobDigests::from_claims(wrong_layer_sha.to_string(), Some(header_sha.as_str()))
-                .unwrap(),
+            checks(&wrong_layer_sha, Some(header_sha.as_str())),
         );
 
         let err = stream

@@ -173,7 +173,6 @@ async fn ordinary_blob_verifies_the_descriptor_and_any_distinct_header() {
         (GOOD_SHA512, GOOD, None),
         (BLOB, OTHER, Some(OTHER_SHA256)),
         (OTHER_SHA512, GOOD, Some(GOOD_SHA512)),
-        (OTHER_SHA256, GOOD, Some(BLOB)),
     ] {
         let client = registry(move |step, req| {
             assert_eq!(step, 0);
@@ -217,6 +216,121 @@ async fn ordinary_blob_verifies_the_descriptor_and_any_distinct_header() {
         assert!(stream.next().await.is_none());
         assert!(stream.next().await.is_none());
     }
+}
+
+#[tokio::test]
+async fn full_blob_claim_conflicts_fail_before_body_read() {
+    let client = registry(|_, _| {
+        let stream = futures_util::stream::poll_fn::<Result<&str, Infallible>, _>(|_| {
+            panic!("read body after contradictory digest claims")
+        });
+        Response::builder()
+            .header(
+                "Docker-Content-Digest",
+                format!("sha256:{}", "0".repeat(64)),
+            )
+            .body(Body::wrap(reqwest::Body::wrap_stream(stream)))
+            .unwrap()
+    });
+    let mut out = Vec::new();
+    for error in [
+        client
+            .pull_blob(&image(), BLOB, &mut out)
+            .await
+            .unwrap_err(),
+        client.pull_blob_stream(&image(), BLOB).await.err().unwrap(),
+        client
+            .pull_blob_stream_partial(&image(), BLOB, 2, None)
+            .await
+            .err()
+            .unwrap(),
+    ] {
+        assert!(
+            matches!(error, Error::DigestError(DigestError::VerificationError { expected, .. }) if expected == BLOB)
+        );
+    }
+    assert!(out.is_empty());
+}
+
+#[tokio::test]
+async fn partial_blob_exposes_distinct_claim_without_verifying_the_suffix() {
+    use futures_util::TryStreamExt;
+    use oci_client::client::BlobResponse;
+
+    let client = registry(|step, _| {
+        let claim = match step {
+            0 => BLOB.to_owned(),
+            1 => format!("sha512:{}", "0".repeat(128)),
+            _ => "sha512:short".into(),
+        };
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header("Docker-Content-Digest", claim)
+            .body(Body::from("content"))
+            .unwrap()
+    });
+    for header in [None, Some(format!("sha512:{}", "0".repeat(128)))] {
+        let BlobResponse::Partial(mut stream) = client
+            .pull_blob_stream_partial(&image(), BLOB, 5, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a partial response");
+        };
+        assert_eq!(stream.digest_header_value, header);
+        assert_eq!(stream.try_next().await.unwrap().unwrap(), "content");
+        assert!(stream.try_next().await.unwrap().is_none());
+    }
+    assert!(matches!(
+        client
+            .pull_blob_stream_partial(&image(), BLOB, 5, None)
+            .await,
+        Err(Error::DigestError(DigestError::InvalidEncoding))
+    ));
+}
+
+#[tokio::test]
+async fn range_requests_distinguish_partial_claims_from_full_verification() {
+    use futures_util::TryStreamExt;
+    use oci_client::client::BlobResponse;
+
+    let client = registry(|step, _| {
+        Response::builder()
+            .status(if step < 2 {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            })
+            .body(Body::from("content"))
+            .unwrap()
+    });
+    assert!(matches!(
+        client
+            .pull_blob_stream_partial(&image(), "sha256:short", 5, None)
+            .await,
+        Ok(BlobResponse::Partial(_))
+    ));
+    assert!(matches!(
+        client
+            .pull_blob_stream_partial(&image(), "unknown:abc", 5, None)
+            .await,
+        Err(Error::DigestError(DigestError::UnsupportedAlgorithm(_)))
+    ));
+    assert!(matches!(
+        client
+            .pull_blob_stream_partial(&image(), "sha256:short", 5, None)
+            .await,
+        Err(Error::DigestError(DigestError::InvalidEncoding))
+    ));
+    let BlobResponse::Full(mut stream) = client
+        .pull_blob_stream_partial(&image(), BLOB, 5, None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a full response");
+    };
+    assert_eq!(stream.try_next().await.unwrap().unwrap(), "content");
+    assert!(stream.try_next().await.is_err());
 }
 
 #[tokio::test]

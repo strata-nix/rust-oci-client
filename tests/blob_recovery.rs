@@ -69,7 +69,7 @@ async fn serve(responses: impl IntoIterator<Item = &str>) -> (Reference, Arc<Mut
 }
 
 #[tokio::test]
-async fn invalid_expected_digests_fail_before_either_get() {
+async fn invalid_expected_digests_fail_before_blob_gets() {
     let transport = tower::service_fn(
         |_: transport::Request| -> future::Ready<Result<transport::Response, std::io::Error>> {
             panic!("unexpected blob GET")
@@ -90,7 +90,19 @@ async fn invalid_expected_digests_fail_before_either_get() {
                 future::ready(())
             })
             .await;
-        for err in [once.unwrap_err(), recovered.unwrap_err()] {
+        let layer = oci_client::manifest::OciDescriptor {
+            digest: expected,
+            urls: Some(vec!["https://mirror.example/blob".into()]),
+            ..Default::default()
+        };
+        let ordinary = client.pull_blob(&image, &layer, tokio::io::sink()).await;
+        let stream = client.pull_blob_stream(&image, &layer).await;
+        for err in [
+            once.unwrap_err(),
+            recovered.unwrap_err(),
+            ordinary.unwrap_err(),
+            stream.err().unwrap(),
+        ] {
             assert!(matches!(
                 err,
                 OciDistributionError::DigestError(DigestError::InvalidEncoding)
