@@ -1,6 +1,6 @@
 //! OCI distribution client for fetching oci images from an OCI compliant remote store
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::convert::TryFrom;
 use std::pin::pin;
 use std::sync::Arc;
@@ -299,18 +299,35 @@ impl Client {
     /// binding. Returns false on a mismatch or contention, so callers can
     /// conservatively use a fresh client without retaining another secret.
     pub fn try_bind_auth(&self, registry: &str, auth: &RegistryAuth) -> bool {
+        self.try_bind_auth_with(registry, auth, |auth| Arc::new(auth.clone()))
+    }
+
+    /// Like [`Self::try_bind_auth`], but move an immutable credential snapshot
+    /// into a vacant binding without copying its contents.
+    pub fn try_bind_shared_auth(&self, registry: &str, auth: Arc<RegistryAuth>) -> bool {
+        self.try_bind_auth_with(registry, auth, std::convert::identity)
+    }
+
+    fn try_bind_auth_with<A: std::borrow::Borrow<RegistryAuth>>(
+        &self,
+        registry: &str,
+        auth: A,
+        into_shared: impl FnOnce(A) -> Arc<RegistryAuth>,
+    ) -> bool {
         if let Ok(store) = self.auth_store.try_read() {
             if let Some(previous) = store.get(registry) {
-                return previous.as_ref() == auth;
+                return previous.as_ref() == auth.borrow();
             }
         }
-        self.auth_store.try_write().is_ok_and(|mut store| {
-            store
-                .entry(registry.to_owned())
-                .or_insert_with(|| Arc::new(auth.clone()))
-                .as_ref()
-                == auth
-        })
+        self.auth_store
+            .try_write()
+            .is_ok_and(|mut store| match store.entry(registry.to_owned()) {
+                Entry::Occupied(entry) => entry.get().as_ref() == auth.borrow(),
+                Entry::Vacant(entry) => {
+                    entry.insert(into_shared(auth));
+                    true
+                }
+            })
     }
 
     /// Store the authentication information for this registry if it's not already stored in the client.
@@ -3330,6 +3347,29 @@ mod test {
 
     use crate::errors::OciErrorCode;
     use crate::manifest::{self, OciDescriptor, IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE};
+
+    #[test]
+    fn shared_auth_binding_keeps_the_first_snapshot_and_fails_on_contention() {
+        let client = Client::default();
+        let registry = "registry.example";
+        let auth = Arc::new(RegistryAuth::Basic("reader".into(), "first".into()));
+        let same = Arc::new((*auth).clone());
+        let changed = Arc::new(RegistryAuth::Basic("reader".into(), "second".into()));
+
+        let read = client.auth_store.try_read().unwrap();
+        assert!(!client.try_bind_shared_auth(registry, auth.clone()));
+        drop(read);
+        assert!(client.try_bind_shared_auth(registry, auth.clone()));
+        let read = client.auth_store.try_read().unwrap();
+        assert!(client.try_bind_shared_auth(registry, same));
+        assert!(!client.try_bind_shared_auth(registry, changed));
+        assert!(client.try_bind_auth(registry, &auth));
+        assert!(Arc::ptr_eq(&read[registry], &auth));
+        drop(read);
+
+        let _write = client.auth_store.try_write().unwrap();
+        assert!(!client.try_bind_shared_auth(registry, auth));
+    }
 
     #[test]
     fn typed_manifest_fields_and_parse_error_precedence_are_preserved() {
