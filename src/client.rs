@@ -39,8 +39,8 @@ use crate::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest, OciManif
 use crate::secrets::RegistryAuth;
 use crate::sha256_digest;
 use crate::token_cache::{
-    now_epoch_secs, GrantFlight, RegistryOperation, RegistryToken, RegistryTokenType, TokenCache,
-    TokenCacheValue,
+    now_epoch_secs, GrantFlight, GrantSource, RegistryOperation, RegistryToken, RegistryTokenType,
+    TokenCache, TokenCacheValue,
 };
 use crate::transport::{self, Transport};
 use crate::Reference;
@@ -78,17 +78,29 @@ struct UploadRefresh {
     value: TokenCacheValue,
     // Waiters can use the accepted grant only after response validation.
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    discovery: Option<tokio::sync::OwnedMutexGuard<Option<u64>>>,
+}
+
+impl GrantSource<UploadRefresh> {
+    fn value(&self) -> &TokenCacheValue {
+        match self {
+            Self::Cached(value) => value,
+            Self::Pending(refresh) => &refresh.value,
+        }
+    }
+
+    fn into_pending(self) -> Option<PendingGrant> {
+        match self {
+            Self::Cached(_) => None,
+            Self::Pending(refresh) => Some(PendingGrant::Private(refresh)),
+        }
+    }
 }
 
 // A push replay can authenticate successfully without completing its operation.
 // Only the caller that validates the response may commit the pending grant.
 enum PendingGrant {
-    Private {
-        refresh: UploadRefresh,
-        // Keep same-scope discovery serialized until acceptance. A failed or
-        // cancelled operation drops the guard without sharing its grant.
-        discovery: Option<tokio::sync::OwnedMutexGuard<Option<u64>>>,
-    },
+    Private(UploadRefresh),
     Bearer {
         flight: Arc<GrantFlight>,
         value: Arc<TokenCacheValue>,
@@ -98,11 +110,11 @@ enum PendingGrant {
 impl PendingGrant {
     async fn accept(self, tokens: &TokenCache, image: &Reference) {
         match self {
-            Self::Private { refresh, discovery } => {
+            Self::Private(refresh) => {
                 tokens
                     .accept_upload(image, refresh.generation, refresh.value)
                     .await;
-                drop((refresh.guard, discovery));
+                drop((refresh.guard, refresh.discovery));
             }
             Self::Bearer { flight, value } => {
                 tokens
@@ -392,6 +404,56 @@ impl Client {
         }
     }
 
+    // Push discovery, including rediscovery between POST and body, must keep
+    // fresh credentials private until the caller validates the operation.
+    async fn discover_push(
+        &self,
+        image: &Reference,
+        auth: &RegistryAuth,
+    ) -> Result<Option<GrantSource<UploadRefresh>>> {
+        let op = RegistryOperation::Push;
+        let discovery = self.tokens.discovery(image, op).await;
+        let mut public_until = discovery.lock_owned().await;
+        let (current, generation) = self.tokens.snapshot_with_generation(image, op).await;
+        if let Some(value) = current {
+            return Ok(Some(GrantSource::Cached(value)));
+        }
+        if public_until.is_some_and(|end| now_epoch_secs() < end) {
+            return Ok(None);
+        }
+        let Some(discovered) = self.discover_registry(image, auth).await? else {
+            *public_until = Some(self.public_discovery_expiration());
+            return Ok(None);
+        };
+        let (value, guard) = match discovered {
+            Discovery::Granted(value) => (value, None),
+            Discovery::Bearer(challenge) => {
+                let guard = match self
+                    .tokens
+                    .lock_push_refresh(image, generation, &challenge)
+                    .await
+                {
+                    Err((Some(value), _)) if value.challenge.as_ref() == Some(&challenge) => {
+                        return Ok(Some(GrantSource::Cached(value)));
+                    }
+                    lock => lock.ok(),
+                };
+                // The pre-ping generation still governs this private exchange.
+                (
+                    self.exchange_bearer(image, auth, op, challenge).await?,
+                    guard,
+                )
+            }
+        };
+        let reusable = value.live();
+        Ok(Some(GrantSource::Pending(UploadRefresh {
+            generation,
+            value,
+            guard: guard.filter(|_| reusable),
+            discovery: reusable.then_some(public_until),
+        })))
+    }
+
     fn public_discovery_expiration(&self) -> u64 {
         now_epoch_secs().saturating_add(self.tokens.default_expiration_secs.min(300) as u64)
     }
@@ -420,13 +482,20 @@ impl Client {
             Replay::BeginUpload(_) | Replay::Manifest(_) => RegistryOperation::Push,
         };
         let first = request()?;
-        // Fetch owns the DNS and redirect policy on wasm. Keep its existing
-        // authentication path rather than trusting an unverified realm.
+        // Fetch owns DNS and redirects on wasm. Keep discovery first and
+        // defer fresh push grants to the same response validators as native.
         if cfg!(target_arch = "wasm32") {
-            return Ok((
-                first.apply_auth(image, op).await?.send().await?,
-                UploadAuth::Registry,
-            ));
+            let request = match replay {
+                Replay::BeginUpload(pending) | Replay::Manifest(pending) => {
+                    let (request, grant) = first
+                        .apply_upload_auth(image, &UploadAuth::Registry)
+                        .await?;
+                    *pending = grant;
+                    request
+                }
+                _ => first.apply_auth(image, op).await?,
+            };
+            return Ok((request.send().await?, UploadAuth::Registry));
         }
         if !first.targets_credential_registry(image)? {
             return Ok((first.send().await?, UploadAuth::Registry));
@@ -473,63 +542,14 @@ impl Client {
             {
                 return Ok((response, UploadAuth::Registry));
             }
-            let discovery = self.tokens.discovery(image, op).await;
-            let mut public_until = discovery.lock_owned().await;
-            let (mut current, generation) = self.tokens.snapshot_with_generation(image, op).await;
-            let mut guard = None;
-            let fresh = if current.is_some() {
-                None
-            } else {
-                if public_until.is_some_and(|end| now_epoch_secs() < end) {
-                    return Ok((response, UploadAuth::Registry));
-                }
-                let Some(discovered) = self.discover_registry(image, &auth).await? else {
-                    *public_until = Some(self.public_discovery_expiration());
-                    return Ok((response, UploadAuth::Registry));
-                };
-                match discovered {
-                    Discovery::Granted(value) => Some(value),
-                    Discovery::Bearer(challenge) => {
-                        match self
-                            .tokens
-                            .lock_push_refresh(image, generation, &challenge)
-                            .await
-                        {
-                            Err((Some(value), _))
-                                if value.challenge.as_ref() == Some(&challenge) =>
-                            {
-                                current = Some(value);
-                                None
-                            }
-                            lock => {
-                                // If the slot changed, the pre-ping generation still
-                                // governs publication of this private exchange.
-                                guard = lock.ok();
-                                Some(self.exchange_bearer(image, &auth, op, challenge).await?)
-                            }
-                        }
-                    }
-                }
+            let Some(grant) = self.discover_push(image, &auth).await? else {
+                return Ok((response, UploadAuth::Registry));
             };
-            let reusable = fresh.as_ref().is_some_and(TokenCacheValue::live);
-            let discovery = reusable.then_some(public_until);
-            let guard = guard.filter(|_| reusable);
-            let grant = current
-                .as_deref()
-                .or(fresh.as_ref())
-                .expect("cached or discovered grant");
             drop(response);
-            let result = retry.apply_token(&grant.token)?.send().await?;
-            let session = replay.upload_auth(result.status(), Some(grant));
+            let result = retry.apply_token(&grant.value().token)?.send().await?;
+            let session = replay.upload_auth(result.status(), Some(grant.value()));
             if let Replay::BeginUpload(pending) | Replay::Manifest(pending) = replay {
-                *pending = fresh.map(|value| PendingGrant::Private {
-                    refresh: UploadRefresh {
-                        generation,
-                        value,
-                        guard,
-                    },
-                    discovery,
-                });
+                *pending = grant.into_pending();
             }
             return Ok((result, session));
         }
@@ -544,17 +564,15 @@ impl Client {
                     let token = RegistryTokenType::Basic(user.clone(), password.clone());
                     match replay {
                         Replay::BeginUpload(pending) | Replay::Manifest(pending) => {
-                            *pending = Some(PendingGrant::Private {
-                                refresh: UploadRefresh {
-                                    generation,
-                                    value: TokenCacheValue::new(
-                                        token,
-                                        self.tokens.default_expiration_secs,
-                                    ),
-                                    guard: None,
-                                },
+                            *pending = Some(PendingGrant::Private(UploadRefresh {
+                                generation,
+                                value: TokenCacheValue::new(
+                                    token,
+                                    self.tokens.default_expiration_secs,
+                                ),
+                                guard: None,
                                 discovery: None,
-                            });
+                            }));
                         }
                         _ => self.tokens.insert(image, op, token).await,
                     }
@@ -566,10 +584,14 @@ impl Client {
                 // Only the exchange is shared. Each waiter validates its own
                 // challenge and replays its own resource request at most once.
                 let (flight, value) = loop {
-                    let flight = self
+                    let flight = match self
                         .tokens
                         .grant_flight(image, op, cached.as_ref(), &challenge)
-                        .await;
+                        .await
+                    {
+                        GrantSource::Cached(value) => break (None, value),
+                        GrantSource::Pending(flight) => flight,
+                    };
                     let mut initiator = false;
                     let grant = flight
                         .result
@@ -601,10 +623,10 @@ impl Client {
                     } else {
                         grant.clone()
                     };
-                    break (flight, value);
+                    break (Some(flight), value);
                 };
                 let result = retry.apply_token(&value.token)?.send().await?;
-                if result.status().is_success() {
+                if let Some(flight) = flight.filter(|_| result.status().is_success()) {
                     match replay {
                         Replay::BeginUpload(pending) | Replay::Manifest(pending) => {
                             *pending = Some(PendingGrant::Bearer { flight, value });
@@ -2048,14 +2070,9 @@ impl Client {
         )
         .map_err(|e| OciDistributionError::UrlParseError(e.to_string()))?;
 
-        let res = self
-            .request(Method::POST, &url)?
-            .apply_auth(image, RegistryOperation::Push)
-            .await?
-            .send()
+        self.request(Method::POST, &url)?
+            .send_upload(image, &UploadAuth::Registry, url.as_str(), Some(digest))
             .await?;
-
-        self.blob_location(image, res, url.as_str(), digest).await?;
 
         Ok(())
     }
@@ -2759,17 +2776,34 @@ impl<'a> RequestBuilderWrapper<'a> {
         self,
         image: &Reference,
         session: &UploadAuth,
-    ) -> Result<(Self, Option<UploadRefresh>)> {
-        let op = RegistryOperation::Push;
-        let challenge = match session {
-            UploadAuth::Anonymous => return Ok((self, None)),
-            UploadAuth::Registry => return Ok((self.apply_auth(image, op).await?, None)),
-            UploadAuth::Bearer(challenge) => challenge,
-        };
-        if !self.targets_credential_registry(image)? {
+    ) -> Result<(Self, Option<PendingGrant>)> {
+        if matches!(session, UploadAuth::Anonymous) || !self.targets_credential_registry(image)? {
             return Ok((self, None));
         }
+        let op = RegistryOperation::Push;
         let tokens = &self.client.tokens;
+        let UploadAuth::Bearer(challenge) = session else {
+            let Some(auth) = self
+                .client
+                .auth_store
+                .read()
+                .await
+                .get(image.resolve_registry())
+                .cloned()
+            else {
+                return Ok((self, None));
+            };
+            if let Some(value) = tokens.snapshot(image, op).await {
+                return Ok((self.apply_token(&value.token)?, None));
+            }
+            let Some(grant) = self.client.discover_push(image, &auth).await? else {
+                return Ok((self, None));
+            };
+            return Ok((
+                self.apply_token(&grant.value().token)?,
+                grant.into_pending(),
+            ));
+        };
         let mut snapshot = tokens.snapshot_with_generation(image, op).await;
         let (generation, guard) = loop {
             let (cached, generation) = snapshot;
@@ -2803,12 +2837,13 @@ impl<'a> RequestBuilderWrapper<'a> {
         let refresh = UploadRefresh {
             generation,
             guard: guard.filter(|_| value.live()),
+            discovery: None,
             value,
         };
-        Ok((request, Some(refresh)))
+        Ok((request, Some(PendingGrant::Private(refresh))))
     }
 
-    // Send exactly once. Only a validated PATCH or final PUT can publish a refresh.
+    // Send once. Only a validated PATCH, final PUT or mount may publish a refresh.
     async fn send_upload(
         self,
         image: &Reference,
@@ -2831,11 +2866,7 @@ impl<'a> RequestBuilderWrapper<'a> {
             if digest.is_none() {
                 upload_url(&location)?;
             }
-            client
-                .tokens
-                .accept_upload(image, refresh.generation, refresh.value)
-                .await;
-            drop(refresh.guard);
+            refresh.accept(&client.tokens, image).await;
         }
         Ok(location)
     }
@@ -4007,20 +4038,39 @@ mod test {
         let image: Reference = "registry.example/cache:latest".parse()?;
         let op = RegistryOperation::Push;
         let url = "https://registry.example/upload";
-        let session = UploadAuth::Bearer(BearerChallenge {
+        let challenge = BearerChallenge {
             realm: "https://registry.example/token".into(),
             service: None,
-        });
-        for replace in [false, true] {
+        };
+        for (basic, replace) in [(false, false), (false, true), (true, false), (true, true)] {
             let client = Client::new_with_transport(
                 ClientConfig::default(),
                 tower::service_fn(|req: transport::Request| async move {
                     let response = match *req.method() {
+                        Method::POST => {
+                            assert_eq!(req.headers()[AUTHORIZATION], "Basic dXNlcjpwYXNz");
+                            http::Response::builder()
+                                .status(StatusCode::ACCEPTED)
+                                .header(LOCATION, "/upload")
+                                .body(transport::Body::empty())
+                                .unwrap()
+                        }
+                        Method::GET if req.uri().path() == "/v2/" => http::Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .extension(transport::EffectiveUrl(req.uri().clone()))
+                            .header(
+                                WWW_AUTHENTICATE,
+                                r#"Bearer realm="https://registry.example/token""#,
+                            )
+                            .body(transport::Body::empty())
+                            .unwrap(),
                         Method::GET => {
+                            assert_eq!(req.uri().path(), "/token");
                             http::Response::new(transport::Body::from(r#"{"token":"fresh"}"#))
                         }
                         Method::PATCH => {
                             assert_eq!(req.headers()[AUTHORIZATION], "Bearer fresh");
+                            assert_eq!(transport::collect(req.into_body()).await.unwrap(), "{}");
                             tokio::task::yield_now().await;
                             http::Response::builder()
                                 .status(StatusCode::ACCEPTED)
@@ -4033,11 +4083,34 @@ mod test {
                     Ok::<_, Infallible>(response)
                 }),
             );
-            client
-                .store_auth(image.resolve_registry(), RegistryAuth::Anonymous)
-                .await;
+            let session = if basic {
+                let auth = RegistryAuth::Basic("user".into(), "pass".into());
+                assert!(client.try_bind_auth(image.resolve_registry(), &auth));
+                client
+                    .tokens
+                    .insert(
+                        &image,
+                        op,
+                        RegistryTokenType::Basic("user".into(), "pass".into()),
+                    )
+                    .await;
+                let (_, session) = client.begin_upload(&image).await?;
+                // Model a concurrent Bearer replacement expiring before the first body.
+                let expired = TokenCacheValue::grant(
+                    br#"{"token":"old"}"#,
+                    0,
+                    now_epoch_secs(),
+                    challenge.clone(),
+                )?;
+                client.tokens.store(&image, op, expired).await;
+                session
+            } else {
+                assert!(client.try_bind_auth(image.resolve_registry(), &RegistryAuth::Anonymous));
+                UploadAuth::Bearer(challenge.clone())
+            };
             let mut upload = pin!(client
                 .request(Method::PATCH, url)?
+                .body("{}")
                 .send_upload(&image, &session, url, None));
             assert!(futures_util::poll!(&mut upload).is_pending());
             assert!(client.tokens.snapshot(&image, op).await.is_none());

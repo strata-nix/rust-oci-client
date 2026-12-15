@@ -188,8 +188,13 @@ impl TokenCacheValue {
     }
 }
 
-#[derive(Default)]
+pub(crate) enum GrantSource<T> {
+    Cached(Arc<TokenCacheValue>),
+    Pending(T),
+}
+
 pub(crate) struct GrantFlight {
+    generation: u64,
     pub(crate) result: OnceCell<Result<Arc<TokenCacheValue>, Arc<OciDistributionError>>>,
     // Direct replays share their flight. Other push paths must wait for the
     // first accepted replay or for all owners of the flight to go away.
@@ -395,7 +400,7 @@ impl TokenCache {
         op: RegistryOperation,
         rejected: Option<&Arc<TokenCacheValue>>,
         challenge: &BearerChallenge,
-    ) -> Arc<GrantFlight> {
+    ) -> GrantSource<Arc<GrantFlight>> {
         let mut waited = None;
         loop {
             let mut tokens = self.tokens.write().await;
@@ -405,10 +410,7 @@ impl TokenCache {
                     slot.replace(None);
                 } else if current.challenge.as_ref() == Some(challenge) {
                     // An earlier 401 arrived after another reader already refreshed.
-                    return Arc::new(GrantFlight {
-                        result: OnceCell::new_with(Some(Ok(current.clone()))),
-                        ..Default::default()
-                    });
+                    return GrantSource::Cached(current.clone());
                 }
             }
             let now = now_epoch_secs();
@@ -430,7 +432,7 @@ impl TokenCache {
                 .find(|(key, _)| key == challenge)
                 .and_then(|(_, weak)| weak.upgrade())
             {
-                return flight;
+                return GrantSource::Pending(flight);
             }
             // Direct replays may join each other above. Only a new push flight
             // competes with discovery and bodies for the empty generation.
@@ -451,12 +453,13 @@ impl TokenCache {
                 None
             };
             let flight = Arc::new(GrantFlight {
+                generation: slot.generation,
+                result: OnceCell::new(),
                 push: std::sync::Mutex::new(push),
-                ..Default::default()
             });
             slot.flights
                 .push((challenge.clone(), Arc::downgrade(&flight)));
-            return flight;
+            return GrantSource::Pending(flight);
         }
     }
 
@@ -489,7 +492,7 @@ impl TokenCache {
             .position(|(_, weak)| weak.ptr_eq(&Arc::downgrade(flight)))
         {
             slot.flights.swap_remove(i);
-            if slot.current().is_none() {
+            if slot.generation == flight.generation && slot.current().is_none() {
                 slot.replace(Some(value));
             }
         }
@@ -734,8 +737,12 @@ mod tests {
             realm: "https://registry.example/token".into(),
             service: None,
         };
-        let first = cache.grant_flight(&image, op, None, &challenge).await;
-        let second = cache.grant_flight(&image, op, None, &challenge).await;
+        let acquire = || cache.grant_flight(&image, op, None, &challenge);
+        let (GrantSource::Pending(first), GrantSource::Pending(second)) =
+            (acquire().await, acquire().await)
+        else {
+            panic!("expected a shared flight");
+        };
         assert!(Arc::ptr_eq(&first, &second));
         let mut waiter = std::pin::pin!(cache.lock_push_refresh(&image, 0, &challenge));
         assert!(futures_util::poll!(&mut waiter).is_pending());
@@ -747,6 +754,7 @@ mod tests {
         let (observed, generation) = waiter.await.unwrap_err();
         assert_eq!(generation, 1);
         assert!(Arc::ptr_eq(&value, &observed.unwrap()));
+        assert!(matches!(acquire().await, GrantSource::Cached(hit) if Arc::ptr_eq(&hit, &value)));
         cache.accept_grant(&image, op, &second, value).await;
         assert_eq!(cache.snapshot_with_generation(&image, op).await.1, 1);
     }
@@ -771,6 +779,16 @@ mod tests {
         };
         let (_, generation) = cache.snapshot_with_generation(&image, op).await;
         cache.accept_upload(&image, generation, grant(0)).await;
+        assert!(cache.snapshot(&image, op).await.is_none());
+
+        let GrantSource::Pending(flight) = cache.grant_flight(&image, op, None, &challenge).await
+        else {
+            panic!("expected a new flight");
+        };
+        cache.store(&image, op, grant(0)).await;
+        cache
+            .accept_grant(&image, op, &flight, Arc::new(grant(60)))
+            .await;
         assert!(cache.snapshot(&image, op).await.is_none());
 
         let current = cache.store(&image, op, grant(60)).await;
