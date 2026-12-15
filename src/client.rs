@@ -1,4 +1,5 @@
 //! OCI distribution client for fetching oci images from an OCI compliant remote store
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::pin::pin;
@@ -31,15 +32,10 @@ pub use crate::digest::{ExpectedDigest, Sha256Digest, Sha256Manifest};
 pub use crate::types::*;
 
 use crate::digest::{
-    checked_digest_headers, digest_headers, partial_blob_header, validate_digest, BlobDigests,
-    Digester,
+    checked_digest_headers, digest_headers, validate_digest, BlobDigests, Digester, PartialDigest,
 };
 use crate::errors::*;
-use crate::manifest::{
-    ImageIndexEntry, OciImageIndex, OciImageManifest, OciManifest, Versioned,
-    IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
-    OCI_IMAGE_MEDIA_TYPE,
-};
+use crate::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest, OciManifest, Versioned};
 use crate::secrets::RegistryAuth;
 use crate::sha256_digest;
 use crate::token_cache::{
@@ -620,10 +616,10 @@ impl Client {
         self.store_auth_if_needed(image.resolve_registry(), auth)
             .await;
 
-        let (manifest, digest, config) = self._pull_manifest_and_config(image).await?;
-
+        let (manifest, digest) = self._pull_image_manifest(image).await?;
         self.validate_layers(&manifest, accepted_media_types)
             .await?;
+        let config = self.pull_config(image, &manifest).await?;
 
         let layers = stream::iter(&manifest.layers)
             .map(|layer| {
@@ -712,27 +708,25 @@ impl Client {
         self.store_auth_if_needed(image_ref.resolve_registry(), auth)
             .await;
 
+        if self.config.use_monolithic_push && config.data.is_empty() {
+            return Err(OciDistributionError::PushNoDataError);
+        }
+
         let manifest: OciImageManifest = match manifest {
             Some(m) => m,
             None => OciImageManifest::build(layers, &config, None),
         };
 
-        // Upload layers.
-        //
-        // Reuse the per-layer digests already computed while building (or
-        // supplied with) the manifest, rather than hashing every layer a
-        // second time here. For large layers this avoids a full redundant
-        // SHA-256 pass over the data. When `build` produced the manifest its
-        // `layers` are in the same order as `layers`; if a caller supplied a
-        // manifest whose layer count does not match, fall back to hashing each
-        // layer so behaviour is unchanged.
-        let layer_digests: Vec<String> = if manifest.layers.len() == layers.len() {
-            manifest.layers.iter().map(|d| d.digest.clone()).collect()
-        } else {
-            layers.iter().map(|l| l.sha256_digest()).collect()
-        };
-        stream::iter(layers.iter().zip(layer_digests))
-            .map(|(layer, digest)| {
+        // A matching manifest supplies the digests in layer order. A mismatched
+        // count retains the existing fallback of hashing each supplied layer.
+        let matching = manifest.layers.len() == layers.len();
+        stream::iter(layers.iter().enumerate())
+            .map(|(index, layer)| {
+                let digest = if matching {
+                    Cow::Borrowed(manifest.layers[index].digest.as_str())
+                } else {
+                    Cow::Owned(layer.sha256_digest())
+                };
                 // This avoids moving `self` which is &Self
                 // into the async block. We only want to capture
                 // as &Self
@@ -1418,34 +1412,39 @@ impl Client {
             .pull_manifest_raw_with_stored_auth(image, MIME_TYPES_DISTRIBUTION_MANIFEST)
             .await?;
 
-        self.validate_image_manifest(&body).await?;
-
-        debug!("Parsing response as Manifest");
-        let manifest = serde_json::from_slice(&body)
-            .map_err(|e| OciDistributionError::ManifestParsingError(e.to_string()))?;
-        Ok((manifest, digest))
+        Ok((Self::parse_manifest(&body)?, digest))
     }
 
-    async fn validate_image_manifest(&self, body: &[u8]) -> Result<()> {
-        let versioned: Versioned = serde_json::from_slice(body)
-            .map_err(|e| OciDistributionError::VersionedParsingError(e.to_string()))?;
-        debug!(?versioned, "validating manifest");
-        if versioned.schema_version != 2 {
-            return Err(OciDistributionError::UnsupportedSchemaVersionError(
-                versioned.schema_version,
-            ));
+    fn parse_manifest(body: &[u8]) -> Result<OciManifest> {
+        let parsed = serde_json::from_slice::<OciManifest>(body);
+        // A typed object already contains both version fields. On failure keep
+        // Versioned's wider schema range and error precedence. Serde also accepts
+        // positional structs, whose lengths differ from Versioned's.
+        let fallback;
+        let (version, media_type) = match &parsed {
+            Ok(manifest) if body.trim_ascii_start().starts_with(b"{") => match manifest {
+                OciManifest::Image(m) => (i32::from(m.schema_version), m.media_type.as_deref()),
+                OciManifest::ImageIndex(m) => {
+                    (i32::from(m.schema_version), m.media_type.as_deref())
+                }
+            },
+            _ => {
+                fallback = serde_json::from_slice::<Versioned>(body)
+                    .map_err(|e| OciDistributionError::VersionedParsingError(e.to_string()))?;
+                (fallback.schema_version, fallback.media_type.as_deref())
+            }
+        };
+        if version != 2 {
+            return Err(OciDistributionError::UnsupportedSchemaVersionError(version));
         }
-        if let Some(media_type) = versioned.media_type {
-            if media_type != IMAGE_MANIFEST_MEDIA_TYPE
-                && media_type != OCI_IMAGE_MEDIA_TYPE
-                && media_type != IMAGE_MANIFEST_LIST_MEDIA_TYPE
-                && media_type != OCI_IMAGE_INDEX_MEDIA_TYPE
-            {
-                return Err(OciDistributionError::UnsupportedMediaTypeError(media_type));
+        if let Some(media_type) = media_type {
+            if !MIME_TYPES_DISTRIBUTION_MANIFEST.contains(&media_type) {
+                return Err(OciDistributionError::UnsupportedMediaTypeError(
+                    media_type.to_owned(),
+                ));
             }
         }
-
-        Ok(())
+        parsed.map_err(|e| OciDistributionError::ManifestParsingError(e.to_string()))
     }
 
     /// Pull a manifest and its config from the remote OCI Distribution service.
@@ -1532,16 +1531,18 @@ impl Client {
         let (manifest, digest, list_digest) =
             self._pull_image_manifest_and_list_digest(image).await?;
 
+        let config = self.pull_config(image, &manifest).await?;
+        Ok((manifest, digest, config, list_digest))
+    }
+
+    async fn pull_config(&self, image: &Reference, manifest: &OciImageManifest) -> Result<Config> {
         let mut out: Vec<u8> = Vec::new();
         debug!("Pulling config layer");
         self.pull_blob(image, &manifest.config, &mut out).await?;
-        let media_type = manifest.config.media_type.clone();
-        let annotations = manifest.annotations.clone();
-        Ok((
-            manifest,
-            digest,
-            Config::new(out, media_type, annotations),
-            list_digest,
+        Ok(Config::new(
+            out,
+            manifest.config.media_type.clone(),
+            manifest.annotations.clone(),
         ))
     }
 
@@ -1665,16 +1666,17 @@ impl Client {
     ) -> Result<BlobResponse> {
         let layer = layer.as_layer_descriptor();
         let digest = layer.digest;
+        let partial = PartialDigest::new(digest)?;
         let (response, url) = self
             .pull_blob_response(image, layer, Some(offset), length)
             .await?;
         match response.status() {
             StatusCode::OK => {
-                let digests = BlobDigests::new(response.headers(), ExpectedDigest::new(digest)?)?;
+                let digests = BlobDigests::new(response.headers(), partial.expected()?)?;
                 Ok(BlobResponse::Full(verified_blob_stream(response, digests)))
             }
             StatusCode::PARTIAL_CONTENT => {
-                let header = partial_blob_header(response.headers(), digest)?;
+                let header = partial.header(response.headers())?;
                 Ok(BlobResponse::Partial(blob_stream(response, header)))
             }
             _ => Err(response_error(response, &url).await),
@@ -2122,11 +2124,6 @@ impl Client {
                     .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST))
             })
             .await?;
-        let filters_header = res
-            .headers()
-            .get(OCI_FILTERS_APPLIED_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
         // Only a complete 404 can select the legacy tag endpoint.
         if res.status() == StatusCode::NOT_FOUND {
             error_body(res, &url).await?;
@@ -2139,6 +2136,13 @@ impl Client {
                 .await;
         }
 
+        let filter_applied = artifact_type.is_some()
+            && is_referrers_filter_applied(
+                res.headers()
+                    .get(OCI_FILTERS_APPLIED_HEADER)
+                    .and_then(|value| value.to_str().ok()),
+                ARTIFACT_TYPE_FILTER,
+            );
         let body = metadata(res, &url).await?;
         let mut index: OciImageIndex = serde_json::from_slice(&body)
             .map_err(|e| OciDistributionError::ManifestParsingError(e.to_string()))?;
@@ -2151,7 +2155,7 @@ impl Client {
                 .as_ref()
                 .and_then(|annotations| annotations.get(REFERRERS_FILTERS_APPLIED_ANNOTATION))
                 .map(String::as_str);
-            if !is_referrers_filter_applied(filters_header.as_deref(), ARTIFACT_TYPE_FILTER)
+            if !filter_applied
                 && !is_referrers_filter_applied(filters_annotation, ARTIFACT_TYPE_FILTER)
             {
                 index
@@ -3252,6 +3256,48 @@ mod test {
 
     use crate::errors::OciErrorCode;
     use crate::manifest::{self, OciDescriptor, IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE};
+
+    #[test]
+    fn typed_manifest_fields_and_parse_error_precedence_are_preserved() {
+        use OciDistributionError::*;
+        let parse = Client::parse_manifest;
+        let image = serde_json::to_vec(&OciImageManifest::default()).unwrap();
+        assert!(matches!(parse(&image), Ok(OciManifest::Image(_))));
+        assert!(matches!(
+            parse(br#" {"schemaVersion":2,"manifests":[]}"#),
+            Ok(OciManifest::ImageIndex(_))
+        ));
+        for version in [-1, 1, 256] {
+            let body =
+                format!(r#"{{"schemaVersion":{version},"mediaType":"other","manifests":[]}}"#);
+            assert!(
+                matches!(parse(body.as_bytes()), Err(UnsupportedSchemaVersionError(n)) if n == version)
+            );
+        }
+        for body in [
+            r#"{"schemaVersion":2,"mediaType":"other","manifests":[]}"#,
+            r#"{"schemaVersion":2,"mediaType":"other"}"#,
+        ] {
+            assert!(
+                matches!(parse(body.as_bytes()), Err(UnsupportedMediaTypeError(t)) if t == "other")
+            );
+        }
+        assert!(matches!(
+            parse(br#"{"schemaVersion":2}"#),
+            Err(ManifestParsingError(_))
+        ));
+        for body in [
+            r#"{"schemaVersion":2,"schemaVersion":2,"manifests":[]}"#,
+            r#"{"schemaVersion":"2"}"#,
+            r#"[2,null,[],null,null]"#,
+            "{",
+        ] {
+            assert!(matches!(
+                parse(body.as_bytes()),
+                Err(VersionedParsingError(_))
+            ));
+        }
+    }
 
     #[rstest]
     #[case::missing(None, false)]

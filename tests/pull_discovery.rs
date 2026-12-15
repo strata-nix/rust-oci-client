@@ -296,7 +296,7 @@ async fn range_requests_distinguish_partial_claims_from_full_verification() {
 
     let client = registry(|step, _| {
         Response::builder()
-            .status(if step < 2 {
+            .status(if step < 1 {
                 StatusCode::PARTIAL_CONTENT
             } else {
                 StatusCode::OK

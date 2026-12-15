@@ -318,12 +318,37 @@ pub(crate) fn checked_digest_headers<'a>(
     Ok(values.into_iter().flatten())
 }
 
-/// A range exposes the first distinct claim for later whole-blob verification.
-/// Preserve the supported-algorithm requirement without hashing a suffix.
-pub(crate) fn partial_blob_header(headers: &HeaderMap, layer: &str) -> Result<Option<String>> {
-    let mut claims = digest_headers(headers, None)?;
-    Digest::new(layer)?.supported_algorithm()?;
-    Ok(claims.find(|value| *value != layer).map(str::to_owned))
+/// A partial request admits the algorithm before retrieval. Canonical encoding
+/// is required only if the response supplies the complete blob.
+#[derive(Clone, Copy)]
+pub(crate) struct PartialDigest<'a> {
+    value: &'a str,
+    hex: &'a str,
+    algorithm: Algorithm,
+}
+
+impl<'a> PartialDigest<'a> {
+    pub(crate) fn new(value: &'a str) -> Result<Self> {
+        let parsed = Digest::new(value)?;
+        Ok(Self {
+            value,
+            hex: parsed.digest,
+            algorithm: parsed.supported_algorithm()?,
+        })
+    }
+
+    pub(crate) fn expected(self) -> Result<ExpectedDigest<'a>> {
+        if !self.algorithm.valid_encoding(self.hex) {
+            return Err(DigestError::InvalidEncoding);
+        }
+        Ok(ExpectedDigest(self.value, self.algorithm))
+    }
+
+    pub(crate) fn header(self, headers: &HeaderMap) -> Result<Option<String>> {
+        Ok(digest_headers(headers, None)?
+            .find(|value| *value != self.value)
+            .map(str::to_owned))
+    }
 }
 
 /// Only independent header algorithms need their own hash at EOF.
@@ -525,6 +550,32 @@ mod tests {
             matches!(checks.verify(), Err(DigestError::VerificationError { expected, .. })
             if expected == format!("sha384:{}", "0".repeat(96)))
         );
+    }
+
+    #[test]
+    fn partial_admission_preserves_suffix_and_full_blob_contracts() {
+        assert!(matches!(
+            PartialDigest::new("missing"),
+            Err(DigestError::MissingAlgorithm)
+        ));
+        assert!(
+            matches!(PartialDigest::new("md5:abc"), Err(DigestError::UnsupportedAlgorithm(value)) if value == "md5")
+        );
+        let partial = PartialDigest::new("sha256:short").unwrap();
+        assert_eq!(partial.header(&HeaderMap::new()).unwrap(), None);
+        assert!(matches!(
+            partial.expected(),
+            Err(DigestError::InvalidEncoding)
+        ));
+        let sha = sha256_digest(b"blob");
+        let partial = PartialDigest::new(&sha).unwrap();
+        assert_eq!(partial.expected().unwrap().verify(b"blob").unwrap(), sha);
+        let mut headers = HeaderMap::new();
+        headers.insert(DOCKER_DIGEST_HEADER, sha.parse().unwrap());
+        assert_eq!(partial.header(&headers).unwrap(), None);
+        let alt = format!("sha512:{}", hex::encode(sha2::Sha512::digest(b"blob")));
+        headers.append(DOCKER_DIGEST_HEADER, alt.parse().unwrap());
+        assert_eq!(partial.header(&headers).unwrap(), Some(alt));
     }
 
     #[test]
