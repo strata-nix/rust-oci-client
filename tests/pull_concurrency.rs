@@ -1,4 +1,4 @@
-//! Deterministic overlap at the token endpoint exercises the real pull auth path.
+//! Deterministic overlap at the token endpoint exercises the real registry auth path.
 use std::{
     convert::Infallible,
     sync::{
@@ -10,9 +10,10 @@ use std::{
 
 use http::{
     header::{AUTHORIZATION, WWW_AUTHENTICATE},
-    Response,
+    Method, Response,
 };
 use oci_client::{
+    client::ClientConfig,
     errors::OciDistributionError as Error,
     secrets::RegistryAuth,
     token_cache::{RegistryToken, RegistryTokenType},
@@ -59,6 +60,140 @@ async fn read(client: &Client, reference: &Reference) -> Result<(), Error> {
         .pull_manifest_raw(reference, &credentials(), &[])
         .await
         .map(|_| ())
+}
+
+// The first grant belongs only to its initiator. Poll both operations into
+// that exchange before returning it, then require reuse of the live refresh.
+fn refresh_client(next_authorization: Option<&'static str>) -> (Client, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let client = Client::new_with_transport(
+        ClientConfig {
+            use_monolithic_push: true,
+            ..Default::default()
+        },
+        service_fn(move |req: transport::Request| {
+            let step = count.fetch_add(1, SeqCst);
+            async move {
+                let reply = match step {
+                    0 | 2 => {
+                        assert_ne!(req.uri().path(), "/v2/");
+                        assert!(!req.headers().contains_key(AUTHORIZATION));
+                        challenge(&req, "token", "fixture")
+                    }
+                    1 => {
+                        assert_eq!(req.uri().path(), "/token");
+                        tokio::task::yield_now().await;
+                        Response::new(Body::from(r#"{"token":"initial","expires_in":0}"#))
+                    }
+                    4 => {
+                        assert_eq!(req.uri().path(), "/token");
+                        if next_authorization.is_none() {
+                            // A bound, non-listening loopback socket refuses the connection.
+                            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                            let url = format!("http://{}/token", socket.local_addr().unwrap());
+                            let error = reqwest::Client::builder()
+                                .no_proxy()
+                                .build()
+                                .unwrap()
+                                .get(url)
+                                .send()
+                                .await
+                                .unwrap_err();
+                            return Err(error);
+                        }
+                        token("fresh")
+                    }
+                    3 | 5 | 6 => {
+                        let expected = match step {
+                            3 => "Bearer initial",
+                            5 => {
+                                tokio::task::yield_now().await;
+                                "Bearer fresh"
+                            }
+                            _ => next_authorization.unwrap(),
+                        };
+                        assert_eq!(req.headers()[AUTHORIZATION], expected);
+                        let status = match *req.method() {
+                            Method::GET => 200,
+                            Method::POST => 202,
+                            Method::PUT => 201,
+                            _ => panic!("unexpected method"),
+                        };
+                        Response::builder()
+                            .status(status)
+                            .header("Location", "/upload")
+                            .body(Body::from("private"))
+                            .unwrap()
+                    }
+                    _ => panic!("unexpected request"),
+                };
+                Ok(reply)
+            }
+        }),
+    );
+    (client, requests)
+}
+
+#[tokio::test]
+async fn waiter_refresh_is_reused_by_the_next_read() {
+    let (client, requests) = refresh_client(Some("Bearer fresh"));
+    let reference = image("latest");
+    tokio::try_join!(biased; read(&client, &reference), read(&client, &reference)).unwrap();
+    read(&client, &reference).await.unwrap();
+    assert_eq!(requests.load(SeqCst), 7);
+}
+
+#[tokio::test]
+async fn waiter_refresh_preserves_a_newer_grant() {
+    let (client, requests) = refresh_client(Some("Bearer newer"));
+    let reference = image("latest");
+    let (first, second, ()) = tokio::join!(biased;
+        read(&client, &reference), read(&client, &reference),
+        async {
+            tokio::task::yield_now().await;
+            // The fresh replay is in progress, but its response has not arrived.
+            assert_eq!(requests.load(SeqCst), 6);
+            seed(&client, "newer").await;
+        }
+    );
+    first.unwrap();
+    second.unwrap();
+    read(&client, &reference).await.unwrap();
+    assert_eq!(requests.load(SeqCst), 7);
+}
+
+#[tokio::test]
+async fn waiter_refresh_is_reused_by_the_upload_body() {
+    let (client, requests) = refresh_client(Some("Bearer fresh"));
+    let reference = image("latest");
+    client
+        .store_auth_if_needed(reference.resolve_registry(), &credentials())
+        .await;
+    let digest = "sha256:fa2c8cc4f28176bbeed4b736df569a34c79cd3723e9ec42f9674b4d46ac6b8b8";
+    tokio::try_join!(biased;
+        client.push_manifest_raw(&reference, "{}", "application/json".parse().unwrap()),
+        client.push_blob(&reference, "blob", digest)
+    )
+    .unwrap();
+    assert_eq!(requests.load(SeqCst), 7);
+}
+
+#[tokio::test]
+async fn waiter_refresh_connection_failure_stays_an_exchange_error() {
+    let (client, requests) = refresh_client(None);
+    let reference = image("latest");
+    let (first, second) =
+        tokio::join!(biased; read(&client, &reference), read(&client, &reference));
+    first.unwrap();
+    let Error::TransportError(source) = second.unwrap_err() else {
+        panic!("expected an opaque exchange error");
+    };
+    assert!(
+        matches!(source.downcast_ref::<Arc<Error>>().map(Arc::as_ref), Some(Error::RequestError(e)) if e.is_connect())
+    );
+    assert_eq!(requests.load(SeqCst), 5);
 }
 
 #[derive(Default)]

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     routing::{any, get, post},
     Router,
 };
@@ -27,13 +27,27 @@ const BEARER_TOKEN: &str = "e30.e30.signature";
 /// all. An empty string means the endpoint was reached without credentials.
 type Seen = Arc<Mutex<Option<String>>>;
 
-async fn upload_session(State(seen): State<Seen>, headers: HeaderMap) -> StatusCode {
+async fn upload_session(
+    State(seen): State<Seen>,
+    method: Method,
+    headers: HeaderMap,
+) -> (StatusCode, [(&'static str, String); 1]) {
     let authorization = match headers.get("Authorization") {
         Some(value) => value.to_str().unwrap_or("<not utf-8>").to_string(),
         None => String::new(),
     };
-    *seen.lock().unwrap() = Some(authorization);
-    StatusCode::ACCEPTED
+    let host = headers["Host"].to_str().unwrap();
+    if method == Method::PATCH {
+        *seen.lock().unwrap() = Some(authorization);
+        (
+            StatusCode::ACCEPTED,
+            [("Location", format!("http://{host}/upload"))],
+        )
+    } else {
+        assert_eq!(method, Method::PUT);
+        assert_eq!(*seen.lock().unwrap(), Some(authorization));
+        (StatusCode::CREATED, [("Location", "/blob".into())])
+    }
 }
 
 async fn spawn(router: impl FnOnce(&str) -> Router) -> String {
@@ -58,10 +72,22 @@ fn registry(challenge: Challenge, location: String, seen: Seen) -> Router {
         get(|| async { format!(r#"{{"token":"{BEARER_TOKEN}"}}"#) }),
     );
 
+    // A successful anonymous POST establishes an anonymous session. Challenge
+    // the opening request itself so the client negotiates before sending data.
+    let expected = match challenge {
+        Challenge::Basic => BASIC_CREDENTIALS.to_string(),
+        Challenge::Bearer => format!("Bearer {BEARER_TOKEN}"),
+    };
     Router::new()
         .route(
-            "/v2/",
-            get(move |headers: HeaderMap| async move {
+            "/v2/repo/blobs/uploads/",
+            post(move |headers: HeaderMap| async move {
+                if headers
+                    .get("Authorization")
+                    .is_some_and(|v| v == expected.as_str())
+                {
+                    return (StatusCode::ACCEPTED, [("Location", location)]);
+                }
                 let www_authenticate = match challenge {
                     Challenge::Basic => "Basic realm=\"registry\"".to_string(),
                     Challenge::Bearer => {
@@ -74,10 +100,6 @@ fn registry(challenge: Challenge, location: String, seen: Seen) -> Router {
                     [("WWW-Authenticate", www_authenticate)],
                 )
             }),
-        )
-        .route(
-            "/v2/repo/blobs/uploads/",
-            post(|| async { (StatusCode::ACCEPTED, [("Location", location)]) }),
         )
         .route("/upload", any(upload_session))
         .merge(token_endpoint)
@@ -98,10 +120,8 @@ async fn push_to(registry: &str) {
 
     let image = Reference::try_from(format!("{registry}/repo")).unwrap();
     let blob = b"a blob the registry does not have yet".to_vec();
-    // Never checked, the fake registry does not verify the digest.
-    let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-    // The outcome of the push is irrelevant, what matters is what the upload endpoint saw.
-    let _ = client.push_blob(&image, blob, digest).await;
+    let digest = "sha256:72b912d2e8bcdfce9003a4507676ea8cd9d27d3454a2afd3d96f2f473a6c28e5";
+    client.push_blob(&image, blob, digest).await.unwrap();
 }
 
 #[tokio::test]

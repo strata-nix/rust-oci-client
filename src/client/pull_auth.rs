@@ -146,6 +146,18 @@ async fn allowed_realm(registry: &Url, realm: &str) -> bool {
     }
 }
 
+// A waiter owns its refresh diagnostics. Keep other exchange failures opaque
+// to callers that retry ordinary resource transport errors.
+pub(super) fn refresh_error(
+    error: crate::errors::OciDistributionError,
+) -> crate::errors::OciDistributionError {
+    use crate::errors::OciDistributionError::*;
+    match error {
+        AuthenticationFailure { .. } | RegistryTokenDecodeError(_) => error,
+        _ => TransportError(Box::new(std::sync::Arc::new(error))),
+    }
+}
+
 // The exchange result is shared, but each operation returns an owned error.
 pub(super) fn exchange_error(
     error: &std::sync::Arc<crate::errors::OciDistributionError>,

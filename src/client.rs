@@ -264,15 +264,12 @@ impl Client {
         &self,
         reference: &Reference,
         op: RegistryOperation,
-    ) -> Result<Option<RegistryTokenType>> {
+    ) -> Result<Option<Arc<TokenCacheValue>>> {
         let registry = reference.resolve_registry();
         let Some(auth) = self.auth_store.read().await.get(registry).cloned() else {
             return Ok(None);
         };
-        Ok(self
-            .discover(reference, &auth, op)
-            .await?
-            .map(|v| v.token.clone()))
+        self.discover(reference, &auth, op).await
     }
 
     async fn discover(
@@ -361,7 +358,7 @@ impl Client {
             self.tokens.snapshot(image, op).await
         };
         let first = match &cached {
-            Some(value) => first.apply_token(value.token.clone())?,
+            Some(value) => first.apply_token(&value.token)?,
             None => first,
         };
         let response = first.send().await?;
@@ -384,7 +381,7 @@ impl Client {
         {
             if let Some(grant) = self.discover(image, &auth, op).await? {
                 drop(response);
-                let result = retry.apply_token(grant.token.clone())?.send().await?;
+                let result = retry.apply_token(&grant.token)?.send().await?;
                 return Ok((
                     result,
                     grant
@@ -402,7 +399,7 @@ impl Client {
                 };
                 drop(response);
                 let token = RegistryTokenType::Basic(user, password);
-                let result = retry.apply_token(token.clone())?.send().await?;
+                let result = retry.apply_token(&token)?.send().await?;
                 if result.status().is_success() {
                     self.tokens.insert(image, op, token).await;
                 }
@@ -428,15 +425,18 @@ impl Client {
                     .await
                     .as_ref()
                     .map_err(pull_auth::exchange_error)?;
-                if !initiator && !grant.live() {
-                    let fresh = self
-                        .exchange_bearer(image, &auth, op, challenge.clone())
-                        .await
-                        .map_err(|error| pull_auth::exchange_error(&Arc::new(error)))?;
-                    let result = retry.apply_token(fresh.token)?.send().await?;
-                    return Ok((result, UploadAuth::Bearer(challenge)));
-                }
-                let result = retry.apply_token(grant.token.clone())?.send().await?;
+                let fresh;
+                let grant = if !initiator && !grant.live() {
+                    fresh = Arc::new(
+                        self.exchange_bearer(image, &auth, op, challenge.clone())
+                            .await
+                            .map_err(pull_auth::refresh_error)?,
+                    );
+                    &fresh
+                } else {
+                    grant
+                };
+                let result = retry.apply_token(&grant.token)?.send().await?;
                 if result.status().is_success() {
                     self.tokens.accept_grant(image, op, &flight, grant).await;
                 }
@@ -2540,10 +2540,10 @@ impl<'a> RequestBuilderWrapper<'a> {
             return Ok(self);
         }
 
-        let Some(token) = self.client.get_auth_token(image, op).await? else {
+        let Some(grant) = self.client.get_auth_token(image, op).await? else {
             return Ok(self);
         };
-        self.apply_token(token)
+        self.apply_token(&grant.token)
     }
 
     // Keep the validated challenge local to this upload. If the POST's
@@ -2561,7 +2561,7 @@ impl<'a> RequestBuilderWrapper<'a> {
         let op = RegistryOperation::Push;
         if let Some(grant) = self.client.tokens.snapshot(image, op).await {
             if grant.challenge.as_ref() == Some(challenge) {
-                return self.apply_token(grant.token.clone());
+                return self.apply_token(&grant.token);
             }
         }
         let auth = self
@@ -2579,10 +2579,10 @@ impl<'a> RequestBuilderWrapper<'a> {
             .exchange_bearer(image, &auth, op, challenge.clone())
             .await?;
         let grant = self.client.tokens.store(image, op, value).await;
-        self.apply_token(grant.token.clone())
+        self.apply_token(&grant.token)
     }
 
-    fn apply_token(self, token: RegistryTokenType) -> Result<Self> {
+    fn apply_token(self, token: &RegistryTokenType) -> Result<Self> {
         let authorization = match token {
             RegistryTokenType::Bearer(token) => {
                 debug!("Using bearer token authentication.");
@@ -2590,7 +2590,7 @@ impl<'a> RequestBuilderWrapper<'a> {
             }
             RegistryTokenType::Basic(username, password) => {
                 debug!("Using HTTP basic authentication.");
-                basic_authorization(&username, &password)?
+                basic_authorization(username, password)?
             }
         };
         Ok(self.header(AUTHORIZATION, authorization))

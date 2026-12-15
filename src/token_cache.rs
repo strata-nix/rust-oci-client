@@ -334,6 +334,11 @@ impl TokenCache {
         value: &Arc<TokenCacheValue>,
     ) {
         let mut tokens = self.tokens.write().await;
+        // A nonlive replay leaves the generation available to a waiter
+        // that successfully refreshes it. Check expiry under the lock.
+        if !value.live() {
+            return;
+        }
         let key = TokenCacheKey::new(reference, op);
         let Some(slot) = tokens.get_mut(&key) else {
             return;
@@ -346,7 +351,7 @@ impl TokenCache {
             .position(|(_, weak)| weak.ptr_eq(&Arc::downgrade(flight)))
         {
             slot.flights.swap_remove(i);
-            if slot.current().is_none() && now_epoch_secs() < value.expiration {
+            if slot.current().is_none() {
                 slot.cached = Some(value.clone());
             }
         }
