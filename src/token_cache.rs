@@ -367,13 +367,12 @@ impl TokenCache {
         reference: &Reference,
         op: RegistryOperation,
         flight: &Arc<GrantFlight>,
-        shared: &Arc<TokenCacheValue>,
-        fresh: Option<TokenCacheValue>,
+        value: Arc<TokenCacheValue>,
     ) {
         let mut tokens = self.tokens.write().await;
         // A nonlive replay leaves the generation available to a waiter
         // that successfully refreshes it. Check expiry under the lock.
-        if !fresh.as_ref().unwrap_or(shared).live() {
+        if !value.live() {
             return;
         }
         let key = TokenCacheKey::new(reference, op);
@@ -389,7 +388,7 @@ impl TokenCache {
         {
             slot.flights.swap_remove(i);
             if slot.current().is_none() {
-                slot.replace(Some(fresh.map_or_else(|| shared.clone(), Arc::new)));
+                slot.replace(Some(value));
             }
         }
     }
