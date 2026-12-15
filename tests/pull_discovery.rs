@@ -88,15 +88,17 @@ async fn raw_manifest_can_prefer_verified_sha256_without_changing_canonical_dige
     let other = format!("sha512:{}", hex::encode(sha2::Sha512::digest("{}")));
     let pinned = image().clone_with_digest(sha.clone());
     for (reference, headers, preferred) in [
+        (image(), vec![], &sha),
         (image(), vec![&alt, &other, &sha], &sha),
         (image(), vec![&sha, &alt], &sha),
+        (pinned.clone(), vec![], &sha),
         (pinned, vec![&other, &alt], &sha),
         (image(), vec![&alt], &alt),
     ] {
-        let canonical = headers[0].clone();
+        let canonical = headers.first().copied().unwrap_or(&sha).clone();
         let headers: Vec<_> = headers.into_iter().cloned().collect();
         let client = registry(move |step, req| {
-            assert!(step < 2);
+            assert!(step < 3);
             assert_eq!(req.method(), Method::GET);
             let mut response = Response::builder();
             for value in &headers {
@@ -114,6 +116,17 @@ async fn raw_manifest_can_prefer_verified_sha256_without_changing_canonical_dige
             .await
             .unwrap();
         assert_eq!(&digest, preferred);
+        let required = client
+            .pull_manifest_raw_requiring_sha256(&reference, &[])
+            .await;
+        if preferred == &sha {
+            assert_eq!(required.unwrap().1, sha);
+        } else {
+            assert!(matches!(
+                required,
+                Err(Error::DigestError(DigestError::MissingSha256))
+            ));
+        }
     }
 
     let client = registry(move |_, _| {
@@ -129,6 +142,12 @@ async fn raw_manifest_can_prefer_verified_sha256_without_changing_canonical_dige
     assert!(matches!(
         client
             .pull_manifest_raw_preferring_sha256(&image(), &[])
+            .await,
+        Err(Error::DigestError(DigestError::VerificationError { .. }))
+    ));
+    assert!(matches!(
+        client
+            .pull_manifest_raw_requiring_sha256(&image(), &[])
             .await,
         Err(Error::DigestError(DigestError::VerificationError { .. }))
     ));

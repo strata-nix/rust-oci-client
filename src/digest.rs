@@ -25,6 +25,9 @@ pub enum DigestError {
     /// Missing digest algorithm
     #[error("Missing digest algorithm")]
     MissingAlgorithm,
+    /// None of the supplied digests uses the required SHA-256 algorithm.
+    #[error("Expected a SHA-256 manifest digest")]
+    MissingSha256,
     /// Digest verification failed
     #[error("Invalid digest. Expected {expected}, got {actual}")]
     VerificationError {
@@ -129,7 +132,7 @@ impl Digester {
 pub(crate) fn digest_headers<'a>(
     headers: &'a HeaderMap,
     expected: Option<&str>,
-) -> Result<impl Iterator<Item = &'a str> + use<'a>> {
+) -> Result<impl Iterator<Item = &'a str> + Clone + use<'a>> {
     let mut values = [None; 3];
     let mut count = 0;
     for header in headers.get_all(DOCKER_DIGEST_HEADER) {

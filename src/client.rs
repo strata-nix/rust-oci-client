@@ -55,6 +55,12 @@ pub use crate::{
 };
 use crate::{DEFAULT_USER_AGENT, MIME_TYPES_DISTRIBUTION_MANIFEST, PUSH_CHUNK_MAX_SIZE};
 
+enum ManifestDigest {
+    Canonical,
+    PreferSha256,
+    RequireSha256,
+}
+
 // Authentication selected by the replayable upload initiation.
 pub(crate) enum UploadAuth {
     Anonymous,
@@ -1209,7 +1215,7 @@ impl Client {
         image: &Reference,
         accepted_media_types: &[&str],
     ) -> Result<(bytes::Bytes, String)> {
-        self.pull_raw_manifest(image, accepted_media_types, false)
+        self.pull_raw_manifest(image, accepted_media_types, ManifestDigest::Canonical)
             .await
     }
 
@@ -1221,7 +1227,19 @@ impl Client {
         image: &Reference,
         accepted_media_types: &[&str],
     ) -> Result<(bytes::Bytes, String)> {
-        self.pull_raw_manifest(image, accepted_media_types, true)
+        self.pull_raw_manifest(image, accepted_media_types, ManifestDigest::PreferSha256)
+            .await
+    }
+
+    /// Like [Self::pull_manifest_raw_preferring_sha256], but reject claims
+    /// without SHA-256 before reading the body. With no reference digest or
+    /// digest headers, compute SHA-256 as usual.
+    pub async fn pull_manifest_raw_requiring_sha256(
+        &self,
+        image: &Reference,
+        accepted_media_types: &[&str],
+    ) -> Result<(bytes::Bytes, String)> {
+        self.pull_raw_manifest(image, accepted_media_types, ManifestDigest::RequireSha256)
             .await
     }
 
@@ -1229,7 +1247,7 @@ impl Client {
         &self,
         image: &Reference,
         accepted_media_types: &[&str],
-        prefer_sha256: bool,
+        selection: ManifestDigest,
     ) -> Result<(bytes::Bytes, String)> {
         let url = self.config.to_v2_manifest_url(image);
         debug!("Pulling image manifest from {}", url);
@@ -1246,6 +1264,13 @@ impl Client {
         }
         let (parts, body) = res.into_parts();
         let mut headers = digest_headers(&parts.headers, image.digest())?;
+        if matches!(selection, ManifestDigest::RequireSha256) {
+            let mut claims = image.digest().into_iter().chain(headers.clone()).peekable();
+            if claims.peek().is_some() && !claims.any(|d| d.starts_with("sha256:")) {
+                return Err(DigestError::MissingSha256.into());
+            }
+        }
+        let prefer_sha256 = !matches!(selection, ManifestDigest::Canonical);
         let body = transport::collect_metadata(body).await?;
         let mut digest = validate_digest(&body, headers.next().map(str::to_owned), image.digest())?;
         if prefer_sha256 && !digest.starts_with("sha256:") {
