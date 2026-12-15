@@ -431,7 +431,8 @@ impl Client {
                 if !initiator && !grant.live() {
                     let fresh = self
                         .exchange_bearer(image, &auth, op, challenge.clone())
-                        .await?;
+                        .await
+                        .map_err(|error| pull_auth::exchange_error(&Arc::new(error)))?;
                     let result = retry.apply_token(fresh.token)?.send().await?;
                     return Ok((result, UploadAuth::Bearer(challenge)));
                 }
