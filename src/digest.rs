@@ -58,6 +58,25 @@ impl<'a> Digest<'a> {
             .ok_or(DigestError::MissingAlgorithm)?;
         Ok(Self { algorithm, digest })
     }
+
+    fn validated(value: &'a str) -> Result<Self> {
+        let parsed = Self::new(value)?;
+        let length = match parsed.algorithm {
+            "sha256" => 64,
+            "sha384" => 96,
+            "sha512" => 128,
+            other => return Err(DigestError::UnsupportedAlgorithm(other.into())),
+        };
+        if parsed.digest.len() != length
+            || !parsed
+                .digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(DigestError::InvalidEncoding);
+        }
+        Ok(parsed)
+    }
 }
 
 /// Helper wrapper around various digest algorithms to make it easier to use them with our blob
@@ -71,6 +90,10 @@ pub(crate) enum Digester {
 }
 
 impl Digester {
+    pub fn for_expected_digest(digest: &str) -> Result<Self> {
+        Self::for_algorithm(Digest::validated(digest)?.algorithm)
+    }
+
     pub fn new(digest: &str) -> Result<Self> {
         Self::for_algorithm(Digest::new(digest)?.algorithm)
     }
@@ -114,21 +137,7 @@ pub(crate) fn digest_headers<'a>(
         if value.is_empty() {
             continue;
         }
-        let parsed = Digest::new(value)?;
-        let length = match parsed.algorithm {
-            "sha256" => 64,
-            "sha384" => 96,
-            "sha512" => 128,
-            other => return Err(DigestError::UnsupportedAlgorithm(other.into())),
-        };
-        if parsed.digest.len() != length
-            || !parsed
-                .digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Err(DigestError::InvalidEncoding);
-        }
+        let parsed = Digest::validated(value)?;
         let same_algorithm = |other: &&str| {
             other
                 .split_once(':')

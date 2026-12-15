@@ -2,8 +2,9 @@ use std::{future, sync::Arc, time::Duration};
 
 use oci_client::{
     client::{BlobRecovery, Client, ClientConfig, ClientProtocol},
+    errors::{DigestError, OciDistributionError},
     secrets::RegistryAuth,
-    Reference,
+    transport, Reference,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -68,6 +69,65 @@ async fn serve(responses: impl IntoIterator<Item = &str>) -> (Reference, Arc<Mut
 }
 
 #[tokio::test]
+async fn invalid_expected_digests_fail_before_either_get() {
+    let transport = tower::service_fn(
+        |_: transport::Request| -> future::Ready<Result<transport::Response, std::io::Error>> {
+            panic!("unexpected blob GET")
+        },
+    );
+    let client = Client::new_with_transport(ClientConfig::default(), transport);
+    let image = "registry.example/fixtures/blob:latest".parse().unwrap();
+    for expected in [
+        "sha256:abcd".into(),
+        format!("sha384:{}", "A".repeat(96)),
+        format!("sha512:{}", "x".repeat(128)),
+    ] {
+        let once = client
+            .pull_blob_once(&image, &expected, None, tokio::io::sink())
+            .await;
+        let recovered = client
+            .pull_blob_with_recovery(&image, &expected, None, tokio::io::sink(), POLICY, |_| {
+                future::ready(())
+            })
+            .await;
+        for err in [once.unwrap_err(), recovered.unwrap_err()] {
+            assert!(matches!(
+                err,
+                OciDistributionError::DigestError(DigestError::InvalidEncoding)
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_shot_checks_size_and_distinct_digest_through_eof() {
+    use sha2::{Digest, Sha384};
+    let header = format!("sha384:{}", hex::encode(Sha384::digest(b"abcdef")));
+    let other = format!("sha384:{}", hex::encode(Sha384::digest(b"other")));
+    for (size, claim, succeeds) in [
+        (None, &header, true),
+        (Some(6), &header, true),
+        (Some(5), &header, false),
+        (Some(7), &header, false),
+        (Some(6), &other, false),
+    ] {
+        let response = format!(
+            "200 OK\r\nAccept-Ranges: bytes\r\nDocker-Content-Digest: {claim}\r\n\r\nabcdef"
+        );
+        let (image, requests) = serve([response.as_str()]).await;
+        let mut bytes = Vec::new();
+        let result = test_client()
+            .pull_blob_once(&image, &digest(), size, &mut bytes)
+            .await;
+        assert_eq!(result.is_ok(), succeeds, "{result:?}");
+        if succeeds {
+            assert_eq!(bytes, b"abcdef");
+        }
+        assert_eq!(requests.lock().await.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn one_shot_keeps_terminal_status_when_diagnostics_are_incomplete() {
     for (status, response) in [
         (404, "404 Not Found\r\nContent-Length: 12\r\n\r\nmissing"),
@@ -79,11 +139,9 @@ async fn one_shot_keeps_terminal_status_when_diagnostics_are_incomplete() {
             .pull_blob_once(&image, &digest(), Some(6), &mut bytes)
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, oci_client::errors::OciDistributionError::RegistryError {
+        assert!(matches!(error, OciDistributionError::RegistryError {
             code, envelope, ..
-        } if code == status && envelope.errors.is_empty())
-        );
+        } if code == status && envelope.errors.is_empty()));
         assert!(bytes.is_empty());
         assert_eq!(requests.lock().await.len(), 1);
     }
@@ -466,9 +524,43 @@ async fn typed_timeout_is_retryable_only_when_selected() {
 fn retry_after_accepts_dates_and_seconds_and_ignores_invalid_hints() {
     use oci_client::client::parse_retry_after;
     assert_eq!(parse_retry_after(" 12 "), Some(Duration::from_secs(12)));
-    assert_eq!(
-        parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
-        Some(Duration::ZERO)
-    );
+    for past in [
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 1994",
+    ] {
+        assert_eq!(parse_retry_after(past), Some(Duration::ZERO));
+    }
     assert_eq!(parse_retry_after("later"), None);
+}
+
+#[tokio::test]
+async fn retry_after_http_dates_reach_status_and_body_retries() {
+    for hint in [
+        "Sun, 06 Nov 2050 08:49:37 GMT",
+        "Sunday, 06-Nov-50 08:49:37 GMT",
+        "Sun Nov  6 08:49:37 2050",
+        "later",
+    ] {
+        let status = format!("503 Busy\r\nRetry-After: {hint}\r\nContent-Length: 0\r\n\r\n");
+        let partial = format!("200 OK\r\nRetry-After: {hint}\r\nContent-Length: 6\r\n\r\n");
+        let (image, _) = serve([status.as_str(), partial.as_str(), FULL]).await;
+        let mut hints = Vec::new();
+        let mut bytes = Vec::new();
+        test_client()
+            .pull_blob_with_recovery(&image, &digest(), Some(6), &mut bytes, POLICY, |retry| {
+                hints.push(retry.retry_after);
+                future::ready(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(hints.len(), 2);
+        for delay in hints {
+            if hint == "later" {
+                assert_eq!(delay, None);
+            } else {
+                assert!(delay.is_some_and(|d| !d.is_zero()), "{hint}");
+            }
+        }
+    }
 }

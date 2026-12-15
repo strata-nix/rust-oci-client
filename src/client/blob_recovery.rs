@@ -53,7 +53,11 @@ impl Client {
         if !response.status().is_success() {
             return Err(response_error(response, &url).await);
         }
-        match blob.read(response, digest, false, pin!(out)).await? {
+        let skip = blob.admit_response(&response, digest, false)?;
+        match blob
+            .read(response.into_body(), digest, skip, pin!(out))
+            .await?
+        {
             None => Ok(()),
             Some(error) => Err(error),
         }
@@ -81,13 +85,12 @@ impl Client {
         Wait: FnMut(BlobRetry) -> Waiting,
         Waiting: Future<Output = ()>,
     {
+        let mut blob = Blob::new(digest, declared_size)?;
         let url = self.config.to_v2_blob_url(image, digest);
         let mut out = pin!(out);
-        let mut blob = Blob::new(digest, declared_size)?;
         let mut range_requested = false;
         let attempts = recovery.max_attempts.max(1);
         for attempt in 1..=attempts {
-            range_requested |= blob.offset > 0 && blob.accept_ranges;
             let range = range_requested.then(|| format!("bytes={}-", blob.offset));
             let mut retry = BlobRetry {
                 attempt,
@@ -99,13 +102,26 @@ impl Client {
                 .await
             {
                 Ok(response) if response.status().is_success() => {
-                    retry.retry_after = retry_after(response.headers());
+                    let skip = blob.admit_response(&response, digest, range_requested)?;
+                    let accepts_ranges = attempt < attempts
+                        && !range_requested
+                        && response
+                            .headers()
+                            .get(ACCEPT_RANGES)
+                            .and_then(|value| value.to_str().ok())
+                            .is_some_and(|value| value.trim().eq_ignore_ascii_case("bytes"));
+                    if attempt < attempts {
+                        retry.retry_after = retry_after(response.headers());
+                    }
                     match blob
-                        .read(response, digest, range_requested, out.as_mut())
+                        .read(response.into_body(), digest, skip, out.as_mut())
                         .await?
                     {
                         None => return Ok(blob.offset),
-                        Some(error) => error,
+                        Some(error) => {
+                            range_requested |= blob.offset > 0 && accepts_ranges;
+                            error
+                        }
                     }
                 }
                 Ok(response) => {
@@ -147,8 +163,7 @@ impl Client {
 fn can_retry(attempt: u32, attempts: u32, blob: &Blob, policy: BlobRecovery, range: bool) -> bool {
     attempt < attempts
         && (blob.offset == 0
-            || (blob.total != Some(blob.offset)
-                && (range || blob.accept_ranges || policy.replay_without_ranges)))
+            || (blob.total != Some(blob.offset) && (range || policy.replay_without_ranges)))
 }
 
 fn transient_status(status: StatusCode) -> bool {
@@ -202,7 +217,7 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
     let value = value.trim();
     let seconds = value.parse::<u32>().ok().map(u64::from).or_else(|| {
-        let date = jiff::fmt::rfc2822::parse(value).ok()?.timestamp();
+        let date = http_date(value)?;
         let now = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .ok()?;
@@ -216,17 +231,31 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(seconds))
 }
 
+fn http_date(value: &str) -> Option<jiff::Timestamp> {
+    use jiff::fmt::strtime::BrokenDownTime;
+
+    let mut date = match value.as_bytes().get(3)? {
+        b',' => BrokenDownTime::parse("%a, %d %b %Y %T GMT", value).ok()?,
+        b' ' => BrokenDownTime::parse("%a %b %e %T %Y", value).ok()?,
+        _ => {
+            let mut date = BrokenDownTime::parse("%A, %d-%b-%y %T GMT", value).ok()?;
+            // curl_getdate maps 00..=70 to 2000..=2070. Jiff stops at 68.
+            let year = date.year()?;
+            if year <= 1970 {
+                date.set_year(Some(year + 100)).ok()?;
+            }
+            date
+        }
+    };
+    date.set_offset(Some(jiff::tz::Offset::UTC));
+    date.to_timestamp().ok()
+}
+
 struct Blob {
     offset: u64,
     total: Option<u64>,
-    accept_ranges: bool,
     digester: Digester,
     header_digests: Vec<(String, Digester)>,
-}
-
-struct ResponseSize {
-    length: Option<u64>,
-    replay_prefix: u64,
 }
 
 impl Blob {
@@ -234,18 +263,20 @@ impl Blob {
         Ok(Self {
             offset: 0,
             total: declared_size,
-            accept_ranges: false,
-            digester: Digester::new(digest)?,
+            digester: Digester::for_expected_digest(digest)?,
             header_digests: Vec::new(),
         })
     }
 
-    fn response_size(
+    // A full replay must verify the prefix already delivered to the writer.
+    fn admit_response(
         &mut self,
-        status: StatusCode,
-        headers: &HeaderMap,
+        response: &transport::Response,
+        digest: &str,
         range_requested: bool,
-    ) -> Result<ResponseSize> {
+    ) -> Result<u64> {
+        let status = response.status();
+        let headers = response.headers();
         for encoding in headers.get_all(CONTENT_ENCODING) {
             if !encoding.to_str()?.trim().eq_ignore_ascii_case("identity") {
                 return Err(invalid_blob("expected identity encoding for blob recovery"));
@@ -261,7 +292,7 @@ impl Blob {
             })
             .transpose()?;
 
-        let length = if range_requested && status == StatusCode::PARTIAL_CONTENT {
+        if range_requested && status == StatusCode::PARTIAL_CONTENT {
             let mut ranges = headers.get_all(CONTENT_RANGE).iter();
             let total = ranges
                 .next()
@@ -274,7 +305,6 @@ impl Blob {
             if content_length.is_some_and(|length| length != suffix) {
                 return Err(invalid_blob("blob range and Content-Length disagree"));
             }
-            Some(suffix)
         } else if !range_requested
             && status == StatusCode::OK
             && !headers.contains_key(CONTENT_RANGE)
@@ -282,21 +312,18 @@ impl Blob {
             if let Some(length) = content_length {
                 self.observe_total(length)?;
             }
-            self.total
         } else {
             return Err(invalid_blob(
                 "unexpected HTTP status or range for blob recovery",
             ));
-        };
+        }
 
-        self.accept_ranges = headers
-            .get(ACCEPT_RANGES)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("bytes"));
-        Ok(ResponseSize {
-            length,
-            replay_prefix: if range_requested { 0 } else { self.offset },
-        })
+        for value in digest_headers(headers, Some(digest))? {
+            if value != digest {
+                self.observe_digest(value)?;
+            }
+        }
+        Ok(if range_requested { 0 } else { self.offset })
     }
 
     fn observe_total(&mut self, total: u64) -> Result<()> {
@@ -330,20 +357,12 @@ impl Blob {
     // errors, framing inconsistencies and failed integrity checks are terminal.
     async fn read(
         &mut self,
-        response: transport::Response,
+        body: transport::Body,
         digest: &str,
-        range_requested: bool,
+        mut skip: u64,
         mut out: std::pin::Pin<&mut impl AsyncWrite>,
     ) -> Result<Option<OciDistributionError>> {
-        let size = self.response_size(response.status(), response.headers(), range_requested)?;
-        for value in digest_headers(response.headers(), Some(digest))? {
-            if value != digest {
-                self.observe_digest(value)?;
-            }
-        }
-        let mut stream = response.into_body().into_data_stream();
-        let mut received = 0_u64;
-        let mut skip = size.replay_prefix;
+        let mut stream = body.into_data_stream();
         let mut replay = (skip != 0).then(|| {
             // The replay hash uses the same algorithm as the delivered prefix.
             let mut prefix = self.digester.clone();
@@ -355,25 +374,25 @@ impl Blob {
                 Ok(bytes) => bytes,
                 Err(error) => return Ok(Some(transport::into_oci_error(error))),
             };
-            received = received
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(|| invalid_blob("blob response overflows its size"))?;
-            if size.length.is_some_and(|expected| received > expected) {
+            // Only new bytes advance the offset. Bound the chunk before hashing
+            // even the replayed part of a response that exceeds the total.
+            let len = bytes.len() as u64;
+            let count = skip.min(len);
+            let offset = self
+                .offset
+                .checked_add(len - count)
+                .ok_or_else(|| invalid_blob("blob overflows its size"))?;
+            if self.total.is_some_and(|expected| offset > expected) {
                 return Err(invalid_blob("blob response exceeds its expected size"));
             }
-            if skip != 0 {
-                let count = skip.min(bytes.len() as u64) as usize;
+            if count != 0 {
                 let (prefix, expected) = replay.as_mut().expect("replay state while skipping");
-                prefix.update(bytes.split_to(count));
-                skip -= count as u64;
+                prefix.update(bytes.split_to(count as usize));
+                skip -= count;
                 if skip == 0 {
                     verify_digest(expected, prefix.finalize())?;
                 }
             }
-            let offset = self
-                .offset
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(|| invalid_blob("blob overflows its size"))?;
             out.write_all(&bytes).await?;
             self.digester.update(&bytes);
             for (_, digester) in &mut self.header_digests {
@@ -382,7 +401,7 @@ impl Blob {
             self.offset = offset;
         }
 
-        if skip != 0 || size.length.is_some_and(|expected| received != expected) {
+        if skip != 0 || self.total.is_some_and(|expected| self.offset != expected) {
             return Err(invalid_blob("blob response ended before its expected size"));
         }
         self.verify(digest)?;
@@ -425,4 +444,21 @@ fn verify_digest(expected: &str, actual: String) -> Result<()> {
 
 fn invalid_blob(message: &str) -> OciDistributionError {
     OciDistributionError::SpecViolationError(message.to_owned())
+}
+
+#[test]
+fn http_dates_match_utc_and_curl_two_digit_years() {
+    for (value, expected) in [
+        ("Sun, 06 Nov 2050 08:49:37 GMT", "2050-11-06T08:49:37Z"),
+        ("Sunday, 06-Nov-50 08:49:37 GMT", "2050-11-06T08:49:37Z"),
+        ("Sun Nov  6 08:49:37 2050", "2050-11-06T08:49:37Z"),
+        ("Wednesday, 06-Nov-69 08:49:37 GMT", "2069-11-06T08:49:37Z"),
+        ("Thursday, 06-Nov-70 08:49:37 GMT", "2070-11-06T08:49:37Z"),
+        ("Saturday, 06-Nov-71 08:49:37 GMT", "1971-11-06T08:49:37Z"),
+    ] {
+        assert_eq!(
+            http_date(value).unwrap(),
+            expected.parse::<jiff::Timestamp>().unwrap()
+        );
+    }
 }
