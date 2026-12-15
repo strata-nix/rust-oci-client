@@ -370,7 +370,7 @@ impl TokenCache {
         &self,
         reference: &Reference,
         generation: u64,
-        value: TokenCacheValue,
+        value: Arc<TokenCacheValue>,
     ) {
         let mut tokens = self.tokens.write().await;
         if !value.live() {
@@ -381,7 +381,7 @@ impl TokenCache {
         // Even an empty slot can have seen a replacement and revocation
         // while the upload was in progress.
         if slot.generation == generation && slot.current().is_none() {
-            slot.replace(Some(Arc::new(value)));
+            slot.replace(Some(value));
         }
     }
 
@@ -778,7 +778,9 @@ mod tests {
             .unwrap()
         };
         let (_, generation) = cache.snapshot_with_generation(&image, op).await;
-        cache.accept_upload(&image, generation, grant(0)).await;
+        cache
+            .accept_upload(&image, generation, Arc::new(grant(0)))
+            .await;
         assert!(cache.snapshot(&image, op).await.is_none());
 
         let GrantSource::Pending(flight) = cache.grant_flight(&image, op, None, &challenge).await
@@ -795,7 +797,9 @@ mod tests {
         cache
             .grant_flight(&image, op, Some(&current), &challenge)
             .await;
-        cache.accept_upload(&image, generation, grant(60)).await;
+        cache
+            .accept_upload(&image, generation, Arc::new(grant(60)))
+            .await;
         assert!(cache.snapshot(&image, op).await.is_none());
     }
 
