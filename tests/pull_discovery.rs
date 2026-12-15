@@ -630,19 +630,15 @@ async fn explicit_registry_auth_accepts_basic_and_provider_service() {
 }
 
 #[tokio::test]
-async fn public_ping_and_restricted_repository_writes() {
+async fn restricted_repository_writes_start_at_upload_and_reuse_push_grant() {
     let client = registry(|step, req| match step {
         0 => {
-            assert_eq!(req.uri().path(), "/v2/");
-            Response::new(Body::empty())
-        }
-        1 => {
             assert_eq!(req.method(), Method::POST);
             assert_eq!(req.uri().path(), "/v2/cache/blobs/uploads/");
             assert!(!req.headers().contains_key(AUTHORIZATION));
             challenge(&req.uri().to_string(), BEARER)
         }
-        2 => {
+        1 => {
             assert_eq!(req.headers()[AUTHORIZATION], BASIC);
             assert!(req
                 .uri()
@@ -651,7 +647,7 @@ async fn public_ping_and_restricted_repository_writes() {
                 .contains("scope=repository%3Acache%3Apull%2Cpush"));
             Response::new(Body::from(r#"{"token":"publish"}"#))
         }
-        3 => {
+        2 => {
             assert_eq!(req.method(), Method::POST);
             assert_eq!(req.headers()[AUTHORIZATION], "Bearer publish");
             Response::builder()
@@ -660,10 +656,10 @@ async fn public_ping_and_restricted_repository_writes() {
                 .body(Body::empty())
                 .unwrap()
         }
-        4 | 5 => {
+        3 | 4 => {
             assert_eq!(req.method(), Method::PUT);
             assert_eq!(req.headers()[AUTHORIZATION], "Bearer publish");
-            if step == 5 {
+            if step == 4 {
                 assert_eq!(req.uri(), MANIFEST);
             }
             Response::builder()
@@ -685,11 +681,10 @@ async fn public_ping_and_restricted_repository_writes() {
 }
 
 #[tokio::test]
-async fn manifest_only_write_answers_basic_once_after_public_ping() {
+async fn manifest_only_write_answers_basic_once() {
     let client = registry(|step, req| match step {
-        0 => Response::new(Body::empty()),
-        1 => challenge(MANIFEST, r#"Basic realm="fixture""#),
-        2 => {
+        0 => challenge(MANIFEST, r#"Basic realm="fixture""#),
+        1 => {
             assert_eq!(req.headers()[AUTHORIZATION], BASIC);
             assert_eq!(req.uri(), MANIFEST);
             Response::builder()
@@ -710,15 +705,15 @@ async fn manifest_only_write_answers_basic_once_after_public_ping() {
 }
 
 #[tokio::test]
-async fn discovery_refusal_preserves_status_without_displaying_the_body() {
+async fn token_refusal_preserves_status_without_displaying_the_body() {
     for code in [401, 503] {
         let client = registry(move |step, _| match step {
-            0 => challenge("https://registry.example/v2/", BEARER),
+            0 => challenge(MANIFEST, BEARER),
             1 => Response::builder()
                 .status(code)
                 .body(Body::from("private fixture detail"))
                 .unwrap(),
-            _ => panic!("refused discovery must stop before publication"),
+            _ => panic!("refused exchange must stop before publication"),
         });
         client
             .store_auth_if_needed(image().resolve_registry(), &credentials())
@@ -734,11 +729,11 @@ async fn discovery_refusal_preserves_status_without_displaying_the_body() {
 }
 
 #[tokio::test]
-async fn non_cacheable_discovery_grant_authorizes_the_immediate_write() {
+async fn non_cacheable_resource_grant_authorizes_the_immediate_write() {
     let client = registry(|step, req| match step % 3 {
         0 => {
-            assert_eq!(req.uri().path(), "/v2/");
-            challenge("https://registry.example/v2/", BEARER)
+            assert_eq!(req.uri(), MANIFEST);
+            challenge(MANIFEST, BEARER)
         }
         1 => Response::new(Body::from(r#"{"token":"fixture","expires_in":0}"#)),
         2 => {
@@ -783,18 +778,7 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
                 };
                 let n = step.fetch_add(1, Ordering::Relaxed);
                 let per_upload = if monolithic { 5 } else { 7 };
-                let phase = if anonymous {
-                    1 + n % per_upload
-                } else if n == 0 {
-                    0
-                } else {
-                    1 + (n - 1) % per_upload
-                };
-                let response = match phase {
-                    0 => {
-                        assert_eq!(req.uri().path(), "/v2/");
-                        Response::new(Body::empty())
-                    }
+                let response = match 1 + n % per_upload {
                     1 => {
                         assert_eq!(req.method(), Method::POST);
                         assert!(!req.headers().contains_key(AUTHORIZATION));
@@ -859,7 +843,7 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
         }
         assert_eq!(
             count.load(Ordering::Relaxed),
-            if monolithic { 10 } else { 14 } + usize::from(!anonymous)
+            if monolithic { 10 } else { 14 }
         );
     }
 }
@@ -868,9 +852,8 @@ async fn upload_session_refreshes_non_cacheable_repository_grants_before_each_bo
 async fn refusal_diagnostics_are_bounded_and_keep_status() {
     for token in [false, true] {
         let client = registry(move |step, _| match (step, token) {
-            (0, true) => challenge("https://registry.example/v2/", BEARER),
-            (0, false) => Response::new(Body::empty()),
-            (1, _) => Response::builder()
+            (0, true) => challenge(MANIFEST, BEARER),
+            (0, false) | (1, true) => Response::builder()
                 .status(503)
                 .body(Body::from("x".repeat(9000)))
                 .unwrap(),
@@ -899,7 +882,7 @@ async fn refusal_diagnostics_are_bounded_and_keep_status() {
 #[tokio::test]
 async fn oversized_token_document_stops_before_publication() {
     let client = registry(|step, _| match step {
-        0 => challenge("https://registry.example/v2/", BEARER),
+        0 => challenge(MANIFEST, BEARER),
         1 => Response::new(Body::from(format!(
             r#"{{"token":"fixture","extra":"{}"}}"#,
             "x".repeat(1024 * 1024)
@@ -918,7 +901,7 @@ async fn oversized_token_document_stops_before_publication() {
 }
 
 #[tokio::test]
-async fn public_discovery_is_shared_across_uploads_and_later_challenges_still_apply() {
+async fn public_uploads_skip_discovery_and_later_challenges_still_apply() {
     let client = registry(|step, req| {
         let response = |status| {
             Response::builder()
@@ -928,23 +911,19 @@ async fn public_discovery_is_shared_across_uploads_and_later_challenges_still_ap
                 .unwrap()
         };
         match step {
-            0 => {
-                assert_eq!(req.uri().path(), "/v2/");
-                response(200)
-            }
-            1 | 3 => {
+            0 | 2 => {
                 assert_eq!(req.method(), Method::POST);
                 response(202)
             }
-            2 | 4 => {
+            1 | 3 => {
                 assert_eq!(req.method(), Method::PUT);
                 response(201)
             }
-            5 => {
+            4 => {
                 assert_eq!(req.uri(), MANIFEST);
                 challenge(MANIFEST, r#"Basic realm="fixture""#)
             }
-            6 => {
+            5 => {
                 assert_eq!(req.headers()[AUTHORIZATION], BASIC);
                 response(201)
             }
@@ -1080,25 +1059,23 @@ async fn fallback_classifies_large_registry_errors_by_code() {
 }
 
 #[tokio::test]
-async fn parallel_publications_share_discovery_and_only_live_grants() {
+async fn parallel_publications_share_only_live_grants() {
     for lifetime in [None, Some(60), Some(0)] {
-        let pings = Arc::new(AtomicUsize::new(0));
         let grants = Arc::new(AtomicUsize::new(0));
-        let (p, g) = (pings.clone(), grants.clone());
+        let g = grants.clone();
         let client = Client::new_with_transport(
             Default::default(),
             service_fn(move |req: transport::Request| {
-                let (p, g) = (p.clone(), g.clone());
+                let g = g.clone();
                 async move {
                     let reply = match req.uri().path() {
-                        "/v2/" => {
-                            p.fetch_add(1, Ordering::Relaxed);
+                        "/v2/" => panic!("unexpected discovery"),
+                        _ if req.method() == Method::PUT
+                            && lifetime.is_some()
+                            && !req.headers().contains_key(AUTHORIZATION) =>
+                        {
                             tokio::task::yield_now().await;
-                            if lifetime.is_some() {
-                                challenge(&req.uri().to_string(), BEARER)
-                            } else {
-                                Response::new(Body::empty())
-                            }
+                            challenge(MANIFEST, BEARER)
                         }
                         "/token" => {
                             g.fetch_add(1, Ordering::Relaxed);
@@ -1132,7 +1109,6 @@ async fn parallel_publications_share_discovery_and_only_live_grants() {
             || client.push_manifest_raw(&reference, "{}", "application/json".parse().unwrap());
         tokio::try_join!(push(), push()).unwrap();
         let expected = if lifetime == Some(0) { 2 } else { 1 };
-        assert_eq!(pings.load(Ordering::Relaxed), expected);
         assert_eq!(
             grants.load(Ordering::Relaxed),
             if lifetime.is_some() { expected } else { 0 }
@@ -1200,8 +1176,13 @@ async fn transient_read_keeps_status_when_diagnostics_exceed_budget() {
 }
 
 #[tokio::test]
-async fn anonymous_manifest_starts_at_resource_and_reuses_push_grant() {
-    for ping_only in [false, true] {
+async fn manifest_starts_at_resource_and_reuses_push_grant() {
+    for (auth, ping_only) in [
+        (ANON, false),
+        (ANON, true),
+        (credentials(), false),
+        (credentials(), true),
+    ] {
         let client = registry(move |step, req| {
             match step {
                 0 => {
@@ -1246,7 +1227,7 @@ async fn anonymous_manifest_starts_at_resource_and_reuses_push_grant() {
             }
         });
         client
-            .store_auth_if_needed(image().resolve_registry(), &ANON)
+            .store_auth_if_needed(image().resolve_registry(), &auth)
             .await;
         for _ in 0..2 {
             client

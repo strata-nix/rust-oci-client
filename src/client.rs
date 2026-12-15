@@ -353,11 +353,9 @@ impl Client {
                 UploadAuth::Registry,
             ));
         }
-        // Listings and credentialed publication retain discovery. A bound
-        // anonymous writer can negotiate on the replayable resource itself.
-        let anonymous_push =
-            op == RegistryOperation::Push && matches!(auth, RegistryAuth::Anonymous);
-        let cached = if discover_first && !anonymous_push {
+        // Only listings discover first. A successful unauthenticated POST
+        // also establishes how to send the upload body without a ping.
+        let cached = if discover_first {
             self.discover(image, &auth, op).await?
         } else {
             self.tokens.snapshot(image, op).await
@@ -370,7 +368,7 @@ impl Client {
         if response.status() != StatusCode::UNAUTHORIZED {
             let session = match cached.as_ref().and_then(|v| v.challenge.clone()) {
                 Some(challenge) => UploadAuth::Bearer(challenge),
-                None if anonymous_push && cached.is_none() => UploadAuth::Anonymous,
+                None if cached.is_none() => UploadAuth::Anonymous,
                 None => UploadAuth::Registry,
             };
             return Ok((response, session));
@@ -379,7 +377,7 @@ impl Client {
         let retry = request()?;
         // Some registries advertise the challenge only on the ping. Never
         // fall back after a refused grant or a malformed/redirected challenge.
-        if anonymous_push
+        if op == RegistryOperation::Push
             && cached.is_none()
             && !response.headers().contains_key(WWW_AUTHENTICATE)
             && pull_auth::original_resource(&retry.url, &response)
@@ -1594,7 +1592,7 @@ impl Client {
     pub(crate) async fn begin_upload(&self, image: &Reference) -> Result<(String, UploadAuth)> {
         let url = &self.config.to_v2_blob_upload_url(image);
         let (res, session) = self
-            .send_replayable(image, RegistryOperation::Push, true, || {
+            .send_replayable(image, RegistryOperation::Push, false, || {
                 Ok(self.request(Method::POST, url)?.header(CONTENT_LENGTH, 0))
             })
             .await?;
@@ -1901,7 +1899,7 @@ impl Client {
         let manifest_hash = sha256_digest(&body);
 
         let (res, _) = self
-            .send_replayable(image, RegistryOperation::Push, true, || {
+            .send_replayable(image, RegistryOperation::Push, false, || {
                 Ok(self
                     .request(Method::PUT, &url)?
                     .header(CONTENT_TYPE, content_type.clone())

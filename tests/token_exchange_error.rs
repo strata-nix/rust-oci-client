@@ -197,11 +197,14 @@ async fn a_token_request_refused_for_another_scope_is_reported() {
     assert_token_service_refusal(&err, StatusCode::UNAUTHORIZED);
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![(
-            "/v2/repo/tags/list".to_string(),
-            Some(format!("Bearer {BEARER_TOKEN}"))
-        )],
-        "the registry should receive the pull request only"
+        vec![
+            (
+                "/v2/repo/tags/list".to_string(),
+                Some(format!("Bearer {BEARER_TOKEN}"))
+            ),
+            ("/v2/repo/blobs/uploads/".to_string(), None)
+        ],
+        "the upload must not reuse a pull grant or retry after refusal"
     );
 }
 
