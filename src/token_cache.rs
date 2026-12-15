@@ -195,12 +195,18 @@ struct Slot {
     // A public ping can suppress discovery, never a resource challenge.
     discovery: Arc<tokio::sync::Mutex<Option<u64>>>,
     cached: Option<Arc<TokenCacheValue>>,
+    generation: u64,
     // Only active requests own a flight. Cancellation or refusal never
     // leaves a failed future or a credential in the cache.
     flights: Vec<(BearerChallenge, Weak<GrantFlight>)>,
 }
 
 impl Slot {
+    fn replace(&mut self, value: Option<Arc<TokenCacheValue>>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached = value;
+    }
+
     fn current(&self) -> Option<&Arc<TokenCacheValue>> {
         self.cached.as_ref().filter(|v| v.live())
     }
@@ -262,7 +268,10 @@ impl TokenCache {
         let key = TokenCacheKey::new(reference, op);
         // Grant lifetime is independent of public discovery and the
         // in-progress exchanges coordinated by this slot.
-        tokens.entry(key).or_default().cached = value.live().then(|| value.clone());
+        tokens
+            .entry(key)
+            .or_default()
+            .replace(value.live().then(|| value.clone()));
         value
     }
 
@@ -271,12 +280,39 @@ impl TokenCache {
         reference: &Reference,
         op: RegistryOperation,
     ) -> Option<Arc<TokenCacheValue>> {
+        self.snapshot_with_generation(reference, op).await.0
+    }
+
+    pub(crate) async fn snapshot_with_generation(
+        &self,
+        reference: &Reference,
+        op: RegistryOperation,
+    ) -> (Option<Arc<TokenCacheValue>>, u64) {
         self.tokens
             .read()
             .await
-            .get(&TokenCacheKey::new(reference, op))?
-            .current()
-            .cloned()
+            .get(&TokenCacheKey::new(reference, op))
+            .map(|slot| (slot.current().cloned(), slot.generation))
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn accept_upload(
+        &self,
+        reference: &Reference,
+        generation: u64,
+        value: TokenCacheValue,
+    ) {
+        let mut tokens = self.tokens.write().await;
+        if !value.live() {
+            return;
+        }
+        let key = TokenCacheKey::new(reference, RegistryOperation::Push);
+        let slot = tokens.entry(key).or_default();
+        // Even an empty slot can have seen a replacement and revocation
+        // while the upload was in progress.
+        if slot.generation == generation && slot.current().is_none() {
+            slot.replace(Some(Arc::new(value)));
+        }
     }
 
     #[cfg(test)]
@@ -299,7 +335,7 @@ impl TokenCache {
         let slot = tokens.entry(TokenCacheKey::new(reference, op)).or_default();
         if let Some(current) = slot.current() {
             if rejected.is_some_and(|old| Arc::ptr_eq(current, old)) {
-                slot.cached = None;
+                slot.replace(None);
             } else if current.challenge.as_ref() == Some(challenge) {
                 // An earlier 401 arrived after another reader already refreshed.
                 return Arc::new(OnceCell::new_with(Some(Ok(current.clone()))));
@@ -331,12 +367,13 @@ impl TokenCache {
         reference: &Reference,
         op: RegistryOperation,
         flight: &Arc<GrantFlight>,
-        value: &Arc<TokenCacheValue>,
+        shared: &Arc<TokenCacheValue>,
+        fresh: Option<TokenCacheValue>,
     ) {
         let mut tokens = self.tokens.write().await;
         // A nonlive replay leaves the generation available to a waiter
         // that successfully refreshes it. Check expiry under the lock.
-        if !value.live() {
+        if !fresh.as_ref().unwrap_or(shared).live() {
             return;
         }
         let key = TokenCacheKey::new(reference, op);
@@ -352,7 +389,7 @@ impl TokenCache {
         {
             slot.flights.swap_remove(i);
             if slot.current().is_none() {
-                slot.cached = Some(value.clone());
+                slot.replace(Some(fresh.map_or_else(|| shared.clone(), Arc::new)));
             }
         }
     }
@@ -545,6 +582,36 @@ mod tests {
     fn malformed_jwt_payload_returns_none(#[case] payload: String) {
         let token = format!("e30.{payload}.signature");
         assert!(bearer_token_cache_expiration(&token, 60, now_secs()).is_none());
+    }
+
+    #[tokio::test]
+    async fn upload_acceptance_requires_a_live_grant_and_the_observed_generation() {
+        let cache = TokenCache::new(60);
+        let image: Reference = "registry.example/cache:latest".parse().unwrap();
+        let op = RegistryOperation::Push;
+        let challenge = BearerChallenge {
+            realm: "https://registry.example/token".into(),
+            service: None,
+        };
+        let grant = |ttl| {
+            TokenCacheValue::grant(
+                br#"{"token":"fixture"}"#,
+                ttl,
+                now_secs(),
+                challenge.clone(),
+            )
+            .unwrap()
+        };
+        let (_, generation) = cache.snapshot_with_generation(&image, op).await;
+        cache.accept_upload(&image, generation, grant(0)).await;
+        assert!(cache.snapshot(&image, op).await.is_none());
+
+        let current = cache.store(&image, op, grant(60)).await;
+        cache
+            .grant_flight(&image, op, Some(&current), &challenge)
+            .await;
+        cache.accept_upload(&image, generation, grant(60)).await;
+        assert!(cache.snapshot(&image, op).await.is_none());
     }
 
     #[tokio::test]
