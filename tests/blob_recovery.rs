@@ -68,6 +68,28 @@ async fn serve(responses: impl IntoIterator<Item = &str>) -> (Reference, Arc<Mut
 }
 
 #[tokio::test]
+async fn one_shot_keeps_terminal_status_when_diagnostics_are_incomplete() {
+    for (status, response) in [
+        (404, "404 Not Found\r\nContent-Length: 12\r\n\r\nmissing"),
+        (410, "410 Gone\r\nContent-Length: 12\r\n\r\ngone"),
+    ] {
+        let (image, requests) = serve([response]).await;
+        let mut bytes = Vec::new();
+        let error = test_client()
+            .pull_blob_once(&image, &digest(), Some(6), &mut bytes)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, oci_client::errors::OciDistributionError::RegistryError {
+            code, envelope, ..
+        } if code == status && envelope.errors.is_empty())
+        );
+        assert!(bytes.is_empty());
+        assert_eq!(requests.lock().await.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn range_recovery_uses_authenticated_get_and_preserves_the_digest() {
     let challenge = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fixture\"\r\nContent-Length: 0\r\n\r\n";
     let first = "200 OK\r\nAccept-Ranges: bytes\r\nDocker-Content-Digest: sha512:e32ef19623e8ed9d267f657a81944b3d07adbb768518068e88435745564e8d4150a0a703be2a7d88b61e3d390c2bb97e2d4c311fdc69d6b1267f05f59aa920e7\r\nContent-Length: 6\r\n\r\nabc";

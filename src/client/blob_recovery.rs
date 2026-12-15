@@ -38,6 +38,27 @@ pub struct BlobRetry {
 }
 
 impl Client {
+    /// Pull a registry blob once, checking descriptor claims before writing
+    /// and verifying the complete body at EOF. The caller owns read retries.
+    pub async fn pull_blob_once(
+        &self,
+        image: &Reference,
+        digest: &str,
+        declared_size: Option<u64>,
+        out: impl AsyncWrite,
+    ) -> Result<()> {
+        let mut blob = Blob::new(digest, declared_size)?;
+        let url = self.config.to_v2_blob_url(image, digest);
+        let response = self.send_blob_get(image, &url, None, true).await?;
+        if !response.status().is_success() {
+            return Err(response_error(response, &url).await);
+        }
+        match blob.read(response, digest, false, pin!(out)).await? {
+            None => Ok(()),
+            Some(error) => Err(error),
+        }
+    }
+
     /// Pull an identity-encoded registry blob with bounded recovery of transient reads.
     ///
     /// Use the registry and repository from `image`; alternate blob URLs are not used.
@@ -62,13 +83,7 @@ impl Client {
     {
         let url = self.config.to_v2_blob_url(image, digest);
         let mut out = pin!(out);
-        let mut blob = Blob {
-            offset: 0,
-            total: declared_size,
-            accept_ranges: false,
-            digester: Digester::new(digest)?,
-            header_digests: Vec::new(),
-        };
+        let mut blob = Blob::new(digest, declared_size)?;
         let mut range_requested = false;
         let attempts = recovery.max_attempts.max(1);
         for attempt in 1..=attempts {
@@ -84,20 +99,12 @@ impl Client {
                 .await
             {
                 Ok(response) if response.status().is_success() => {
-                    let size =
-                        blob.response_size(response.status(), response.headers(), range_requested)?;
-                    for value in digest_headers(response.headers(), Some(digest))? {
-                        if value != digest {
-                            blob.observe_digest(value)?;
-                        }
-                    }
                     retry.retry_after = retry_after(response.headers());
-                    match blob.read(response.into_body(), size, out.as_mut()).await? {
-                        None => {
-                            blob.verify(digest)?;
-                            out.flush().await?;
-                            return Ok(blob.offset);
-                        }
+                    match blob
+                        .read(response, digest, range_requested, out.as_mut())
+                        .await?
+                    {
+                        None => return Ok(blob.offset),
                         Some(error) => error,
                     }
                 }
@@ -223,6 +230,16 @@ struct ResponseSize {
 }
 
 impl Blob {
+    fn new(digest: &str, declared_size: Option<u64>) -> Result<Self> {
+        Ok(Self {
+            offset: 0,
+            total: declared_size,
+            accept_ranges: false,
+            digester: Digester::new(digest)?,
+            header_digests: Vec::new(),
+        })
+    }
+
     fn response_size(
         &mut self,
         status: StatusCode,
@@ -313,11 +330,18 @@ impl Blob {
     // errors, framing inconsistencies and failed integrity checks are terminal.
     async fn read(
         &mut self,
-        body: transport::Body,
-        size: ResponseSize,
+        response: transport::Response,
+        digest: &str,
+        range_requested: bool,
         mut out: std::pin::Pin<&mut impl AsyncWrite>,
     ) -> Result<Option<OciDistributionError>> {
-        let mut stream = body.into_data_stream();
+        let size = self.response_size(response.status(), response.headers(), range_requested)?;
+        for value in digest_headers(response.headers(), Some(digest))? {
+            if value != digest {
+                self.observe_digest(value)?;
+            }
+        }
+        let mut stream = response.into_body().into_data_stream();
         let mut received = 0_u64;
         let mut skip = size.replay_prefix;
         let mut replay = (skip != 0).then(|| {
@@ -361,6 +385,8 @@ impl Blob {
         if skip != 0 || size.length.is_some_and(|expected| received != expected) {
             return Err(invalid_blob("blob response ended before its expected size"));
         }
+        self.verify(digest)?;
+        out.flush().await?;
         Ok(None)
     }
 
