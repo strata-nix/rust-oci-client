@@ -920,6 +920,51 @@ async fn oversized_token_document_stops_before_publication() {
 }
 
 #[tokio::test]
+async fn only_buffered_monolithic_upload_rejects_empty_data_before_post() {
+    const EMPTY: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let client = Client::new_with_transport(
+        oci_client::client::ClientConfig {
+            use_monolithic_push: true,
+            ..Default::default()
+        },
+        service_fn(move |req: transport::Request| {
+            let status = match (seen.fetch_add(1, Ordering::Relaxed), req.method()) {
+                (0, &Method::POST) => StatusCode::ACCEPTED,
+                (1, &Method::PUT) => StatusCode::CREATED,
+                (2, &Method::GET) => return std::future::ready(Ok(Response::new(Body::empty()))),
+                _ => panic!("unexpected request"),
+            };
+            assert_eq!(req.headers()["content-length"], "0");
+            std::future::ready(Ok::<_, Infallible>(
+                Response::builder()
+                    .status(status)
+                    .header("Location", "/upload")
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+        }),
+    );
+    client
+        .store_auth_if_needed(image().resolve_registry(), &ANON)
+        .await;
+    assert!(matches!(
+        client.push_blob(&image(), Vec::new(), EMPTY).await,
+        Err(Error::PushNoDataError)
+    ));
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    client
+        .push_blob_stream(&image(), futures_util::stream::empty(), EMPTY, Some(0))
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    client.pull_blob(&image(), EMPTY, &mut bytes).await.unwrap();
+    assert!(bytes.is_empty());
+    assert_eq!(requests.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
 async fn public_uploads_skip_discovery_and_later_challenges_still_apply() {
     let client = registry(|step, req| {
         let response = |status| {
@@ -1192,6 +1237,68 @@ async fn transient_read_keeps_status_when_diagnostics_exceed_budget() {
         .unwrap_err();
     assert!(matches!(error, Error::ServerError { code: 503, .. }));
     assert!(error.to_string().len() < 8192);
+}
+
+#[tokio::test]
+async fn refused_discovery_replay_leaves_the_next_push_cold() {
+    use oci_client::manifest::{OciManifest, OCI_IMAGE_MEDIA_TYPE};
+
+    for upload in [false, true] {
+        let client = registry(move |step, req| match step {
+            0 => {
+                assert_eq!(
+                    req.method(),
+                    if upload { Method::POST } else { Method::PUT }
+                );
+                assert!(!req.headers().contains_key(AUTHORIZATION));
+                Response::builder()
+                    .status(401)
+                    .extension(EffectiveUrl(req.uri().clone()))
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            1 => {
+                assert_eq!(req.uri().path(), "/v2/");
+                challenge(&req.uri().to_string(), BEARER)
+            }
+            2 => {
+                assert_eq!(req.uri().path(), "/token");
+                Response::new(Body::from(r#"{"token":"publish"}"#))
+            }
+            3 => {
+                assert_eq!(req.headers()[AUTHORIZATION], "Bearer publish");
+                // An initiation without a Location cannot start a session.
+                Response::builder()
+                    .status(if upload { 202 } else { 403 })
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            4 => {
+                assert_eq!(req.uri(), MANIFEST);
+                assert!(!req.headers().contains_key(AUTHORIZATION));
+                assert_eq!(req.headers()["content-type"], OCI_IMAGE_MEDIA_TYPE);
+                Response::builder().status(201).body(Body::empty()).unwrap()
+            }
+            _ => panic!("unexpected replay"),
+        });
+        let reference = image();
+        client
+            .store_auth_if_needed(reference.resolve_registry(), &credentials())
+            .await;
+        let manifest = OciManifest::Image(Default::default());
+        if upload {
+            assert!(matches!(
+                client.push_blob(&reference, "data", BLOB).await,
+                Err(Error::RegistryNoLocationError)
+            ));
+        } else {
+            assert!(matches!(
+                client.push_manifest(&reference, &manifest).await,
+                Err(Error::ServerError { code: 403, .. })
+            ));
+        }
+        client.push_manifest(&reference, &manifest).await.unwrap();
+    }
 }
 
 #[tokio::test]

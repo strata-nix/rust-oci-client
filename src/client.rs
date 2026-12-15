@@ -68,15 +68,18 @@ pub(crate) enum UploadAuth {
     Bearer(BearerChallenge),
 }
 
-enum Replay {
+type PendingGrant = Option<(u64, TokenCacheValue)>;
+
+enum Replay<'a> {
     Resource,
     Listing,
-    BeginUpload,
+    BeginUpload(&'a mut PendingGrant),
+    Manifest(&'a mut PendingGrant),
 }
 
-impl Replay {
+impl Replay<'_> {
     fn upload_auth(&self, status: StatusCode, grant: Option<&TokenCacheValue>) -> UploadAuth {
-        if !matches!(self, Self::BeginUpload) || status != StatusCode::ACCEPTED {
+        if !matches!(self, Self::BeginUpload(_)) || status != StatusCode::ACCEPTED {
             return UploadAuth::Registry;
         }
         match grant {
@@ -103,7 +106,7 @@ impl Replay {
 pub struct Client {
     config: Arc<ClientConfig>,
     // Registry -> RegistryAuth
-    auth_store: Arc<RwLock<HashMap<String, RegistryAuth>>>,
+    auth_store: Arc<RwLock<HashMap<String, Arc<RegistryAuth>>>>,
     /// Token cache for the client
     pub tokens: TokenCache,
     /// The HTTP transport that the client sends its requests through
@@ -246,7 +249,7 @@ impl Client {
         self.auth_store
             .write()
             .await
-            .insert(registry.to_string(), auth);
+            .insert(registry.to_string(), Arc::new(auth));
     }
 
     /// Bind a registry to its initial credentials without replacing an existing
@@ -255,13 +258,14 @@ impl Client {
     pub fn try_bind_auth(&self, registry: &str, auth: &RegistryAuth) -> bool {
         if let Ok(store) = self.auth_store.try_read() {
             if let Some(previous) = store.get(registry) {
-                return previous == auth;
+                return previous.as_ref() == auth;
             }
         }
         self.auth_store.try_write().is_ok_and(|mut store| {
             store
                 .entry(registry.to_owned())
-                .or_insert_with(|| auth.clone())
+                .or_insert_with(|| Arc::new(auth.clone()))
+                .as_ref()
                 == auth
         })
     }
@@ -280,7 +284,7 @@ impl Client {
                 .write()
                 .await
                 .entry(registry.to_owned())
-                .or_insert_with(|| auth.clone());
+                .or_insert_with(|| Arc::new(auth.clone()));
         }
     }
 
@@ -318,16 +322,30 @@ impl Client {
         if let Some(value) = self.tokens.snapshot(image, op).await {
             return Ok(Some(value));
         }
-        match self._auth(image, auth, op).await? {
+        let grant = self
+            .discover_uncached(image, auth, op, &mut public_until)
+            .await?;
+        match grant {
             Some(value) => Ok(Some(self.tokens.store(image, op, value).await)),
-            None => {
-                *public_until = Some(
-                    now_epoch_secs()
-                        .saturating_add(self.tokens.default_expiration_secs.min(300) as u64),
-                );
-                Ok(None)
-            }
+            None => Ok(None),
         }
+    }
+
+    async fn discover_uncached(
+        &self,
+        image: &Reference,
+        auth: &RegistryAuth,
+        op: RegistryOperation,
+        public_until: &mut Option<u64>,
+    ) -> Result<Option<TokenCacheValue>> {
+        let grant = self._auth(image, auth, op).await?;
+        if grant.is_none() {
+            *public_until = Some(
+                now_epoch_secs()
+                    .saturating_add(self.tokens.default_expiration_secs.min(300) as u64),
+            );
+        }
+        Ok(grant)
     }
 
     /// Send a bodyless manifest or blob read.
@@ -336,7 +354,7 @@ impl Client {
         image: &Reference,
         request: impl Fn() -> Result<RequestBuilderWrapper<'a>>,
     ) -> Result<transport::Response> {
-        self.send_replayable(image, RegistryOperation::Pull, Replay::Resource, request)
+        self.send_replayable(image, Replay::Resource, request)
             .await
             .map(|(response, _)| response)
     }
@@ -346,10 +364,13 @@ impl Client {
     async fn send_replayable<'a>(
         &'a self,
         image: &Reference,
-        op: RegistryOperation,
-        replay: Replay,
+        replay: Replay<'_>,
         request: impl Fn() -> Result<RequestBuilderWrapper<'a>>,
     ) -> Result<(transport::Response, UploadAuth)> {
+        let op = match replay {
+            Replay::Resource | Replay::Listing => RegistryOperation::Pull,
+            Replay::BeginUpload(_) | Replay::Manifest(_) => RegistryOperation::Push,
+        };
         let first = request()?;
         // Fetch owns the DNS and redirect policy on wasm. Keep its existing
         // authentication path rather than trusting an unverified realm.
@@ -371,7 +392,7 @@ impl Client {
         let Some(auth) = auth else {
             return Ok((first.send().await?, UploadAuth::Registry));
         };
-        if matches!(auth, RegistryAuth::Bearer(_)) {
+        if matches!(*auth, RegistryAuth::Bearer(_)) {
             return Ok((
                 first.apply_credentials(&auth)?.send().await?,
                 UploadAuth::Registry,
@@ -402,23 +423,44 @@ impl Client {
             && !response.headers().contains_key(WWW_AUTHENTICATE)
             && pull_auth::original_resource(&retry.url, &response)
         {
-            if let Some(grant) = self.discover(image, &auth, op).await? {
-                drop(response);
-                let result = retry.apply_token(&grant.token)?.send().await?;
-                let session = replay.upload_auth(result.status(), Some(&grant));
-                return Ok((result, session));
+            // A concurrent push may already have published a usable grant.
+            let discovery = self.tokens.discovery(image, op).await;
+            let mut public_until = discovery.lock().await;
+            let (current, generation) = self.tokens.snapshot_with_generation(image, op).await;
+            let mut fresh = None;
+            let grant = if let Some(value) = current.as_deref() {
+                value
+            } else {
+                if public_until.is_some_and(|end| now_epoch_secs() < end) {
+                    return Ok((response, UploadAuth::Registry));
+                }
+                let Some(value) = self
+                    .discover_uncached(image, &auth, op, &mut public_until)
+                    .await?
+                else {
+                    return Ok((response, UploadAuth::Registry));
+                };
+                fresh.insert(value)
+            };
+            drop(public_until);
+            drop(response);
+            let result = retry.apply_token(&grant.token)?.send().await?;
+            let session = replay.upload_auth(result.status(), Some(grant));
+            // Only the caller can validate the upload location or manifest digest.
+            if let Replay::BeginUpload(pending) | Replay::Manifest(pending) = replay {
+                *pending = fresh.map(|value| (generation, value));
             }
-            return Ok((response, UploadAuth::Registry));
+            return Ok((result, session));
         }
         match pull_auth::challenge(&retry.url, &response).await? {
             Some(pull_auth::Challenge::Basic) if cached.is_none() => {
-                let RegistryAuth::Basic(user, password) = auth else {
+                let RegistryAuth::Basic(user, password) = auth.as_ref() else {
                     return Ok((response, UploadAuth::Registry));
                 };
                 drop(response);
-                let token = RegistryTokenType::Basic(user, password);
-                let result = retry.apply_token(&token)?.send().await?;
+                let result = retry.apply_credentials(&auth)?.send().await?;
                 if result.status().is_success() {
+                    let token = RegistryTokenType::Basic(user.clone(), password.clone());
                     self.tokens.insert(image, op, token).await;
                 }
                 Ok((result, UploadAuth::Registry))
@@ -492,7 +534,7 @@ impl Client {
             .await;
 
         let (res, _) = self
-            .send_replayable(image, RegistryOperation::Pull, Replay::Listing, || {
+            .send_replayable(image, Replay::Listing, || {
                 let mut request = self.request(Method::GET, url)?;
                 if let Some(num) = n {
                     request = request.query("n", num);
@@ -700,9 +742,12 @@ impl Client {
     async fn push_blob_monolithically(
         &self,
         image: &Reference,
-        blob_data: impl Into<bytes::Bytes>,
+        blob_data: bytes::Bytes,
         blob_digest: &str,
     ) -> Result<String> {
+        if blob_data.is_empty() {
+            return Err(OciDistributionError::PushNoDataError);
+        }
         let (location, session) = self.begin_upload(image).await?;
         self.push_monolithically(&location, &session, image, blob_data, blob_digest)
             .await
@@ -1630,8 +1675,9 @@ impl Client {
     /// Begin either kind of upload with an empty, replayable POST.
     pub(crate) async fn begin_upload(&self, image: &Reference) -> Result<(String, UploadAuth)> {
         let url = &self.config.to_v2_blob_upload_url(image);
+        let mut pending = None;
         let (res, session) = self
-            .send_replayable(image, RegistryOperation::Push, Replay::BeginUpload, || {
+            .send_replayable(image, Replay::BeginUpload(&mut pending), || {
                 Ok(self.request(Method::POST, url)?.header(CONTENT_LENGTH, 0))
             })
             .await?;
@@ -1640,6 +1686,9 @@ impl Client {
         let location = self
             .extract_location_header(image, res, url, &StatusCode::ACCEPTED)
             .await?;
+        if let Some((generation, value)) = pending {
+            self.tokens.accept_upload(image, generation, value).await;
+        }
         Ok((location, session))
     }
 
@@ -1695,7 +1744,7 @@ impl Client {
         location: &str,
         session: &UploadAuth,
         image: &Reference,
-        layer: impl Into<bytes::Bytes>,
+        layer: bytes::Bytes,
         blob_digest: &str,
     ) -> Result<String> {
         let mut url =
@@ -1703,11 +1752,7 @@ impl Client {
         url.query_pairs_mut().append_pair("digest", blob_digest);
         let url = url.to_string();
 
-        let layer = layer.into();
         debug!(size = layer.len(), location = ?url, "Pushing monolithically");
-        if layer.is_empty() {
-            return Err(OciDistributionError::PushNoDataError);
-        };
 
         self.request(Method::PUT, &url)?
             .header(CONTENT_LENGTH, layer.len())
@@ -1875,9 +1920,7 @@ impl Client {
         image: &Reference,
         manifest: &OciManifest,
     ) -> Result<ManifestPushResponse> {
-        let mut headers = HeaderMap::new();
-        let content_type = manifest.content_type();
-        headers.insert("Content-Type", content_type.parse().unwrap());
+        let content_type = manifest.content_type().parse().unwrap();
 
         // Serialize the manifest with a canonical json formatter, as described at
         // https://github.com/opencontainers/image-spec/blob/main/considerations.md#json
@@ -1885,8 +1928,7 @@ impl Client {
         let mut ser = serde_json::Serializer::with_formatter(&mut body, CanonicalFormatter::new());
         manifest.serialize(&mut ser).unwrap();
 
-        self.push_manifest_raw(image, body, manifest.content_type().parse().unwrap())
-            .await
+        self.push_manifest_raw(image, body, content_type).await
     }
 
     /// Pushes the manifest, provided as raw bytes, for a specified image
@@ -1913,8 +1955,9 @@ impl Client {
         // See below for more details.
         let manifest_hash = sha256_digest(&body);
 
+        let mut pending = None;
         let (res, _) = self
-            .send_replayable(image, RegistryOperation::Push, Replay::Resource, || {
+            .send_replayable(image, Replay::Manifest(&mut pending), || {
                 Ok(self
                     .request(Method::PUT, &url)?
                     .header(CONTENT_TYPE, content_type.clone())
@@ -1933,7 +1976,7 @@ impl Client {
             .extract_location_header(image, res, &url, &StatusCode::CREATED)
             .await;
 
-        if matches!(ret, Err(OciDistributionError::RegistryNoLocationError)) {
+        let url = if matches!(ret, Err(OciDistributionError::RegistryNoLocationError)) {
             // The registry is violating the OCI Distribution Spec, BUT the OCI
             // image/artifact has been uploaded successfully.
             // The `Location` header contains the sha256 digest of the manifest,
@@ -1943,17 +1986,14 @@ impl Client {
             // oci-distribution users interact with these registries.
             warn!("Registry is not respecting the OCI Distribution Specification: it didn't return the Location of the uploaded Manifest inside of the response headers. Working around this issue...");
 
-            let url_by_digest = self
-                .config
-                .to_v2_manifest_url(&image.clone_with_digest(manifest_hash.clone()));
-
-            return Ok(ManifestPushResponse {
-                url: url_by_digest,
-                digest: manifest_hash,
-            });
+            self.config
+                .to_v2_manifest_url(&image.clone_with_digest(manifest_hash.clone()))
+        } else {
+            ret?
+        };
+        if let Some((generation, value)) = pending {
+            self.tokens.accept_upload(image, generation, value).await;
         }
-
-        let url = ret?;
 
         Ok(ManifestPushResponse {
             url,
@@ -3275,9 +3315,58 @@ mod test {
             ));
         }
         assert!(
-            matches!(Replay::BeginUpload.upload_auth(StatusCode::ACCEPTED, Some(&grant)),
+            matches!(Replay::BeginUpload(&mut None).upload_auth(StatusCode::ACCEPTED, Some(&grant)),
             UploadAuth::Bearer(retained) if retained == challenge)
         );
+    }
+
+    #[tokio::test]
+    async fn push_discovery_preserves_a_concurrent_grant() -> anyhow::Result<()> {
+        let image: Reference = "registry.example/cache:latest".parse()?;
+        let op = RegistryOperation::Push;
+        let client = Client::new_with_transport(
+            ClientConfig::default(),
+            tower::service_fn(|req: transport::Request| async move {
+                let mut response = http::Response::builder();
+                if req.uri().path() == "/v2/" {
+                    tokio::task::yield_now().await;
+                    response = response
+                        .status(StatusCode::UNAUTHORIZED)
+                        .header(WWW_AUTHENTICATE, r#"Basic realm="fixture""#);
+                } else {
+                    assert_eq!(req.method(), Method::POST);
+                    if req.headers().contains_key(AUTHORIZATION) {
+                        assert_eq!(req.headers()[AUTHORIZATION], "Basic dXNlcjpwYXNz");
+                        response = response
+                            .status(StatusCode::ACCEPTED)
+                            .header(LOCATION, "/upload");
+                    } else {
+                        response = response.status(StatusCode::UNAUTHORIZED);
+                    }
+                }
+                Ok::<_, Infallible>(
+                    response
+                        .extension(transport::EffectiveUrl(req.uri().clone()))
+                        .body(transport::Body::empty())
+                        .unwrap(),
+                )
+            }),
+        );
+        let auth = RegistryAuth::Basic("user".into(), "pass".into());
+        assert!(client.try_bind_auth(image.resolve_registry(), &auth));
+        let mut upload = pin!(client.begin_upload(&image));
+        assert!(futures_util::poll!(&mut upload).is_pending());
+        let newer = RegistryTokenType::Bearer(RegistryToken::Token {
+            token: "newer".into(),
+        });
+        client.tokens.insert(&image, op, newer).await;
+        let current = client.tokens.snapshot(&image, op).await.unwrap();
+        upload.await?;
+        assert!(Arc::ptr_eq(
+            &current,
+            &client.tokens.snapshot(&image, op).await.unwrap()
+        ));
+        Ok(())
     }
 
     #[tokio::test]
