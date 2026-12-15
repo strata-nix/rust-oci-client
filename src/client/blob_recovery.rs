@@ -10,7 +10,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use super::{response_error, Client, ExpectedDigest};
 use crate::{
-    digest::{digest_headers, DigestError, Digester},
+    digest::{checked_digest_headers, DigestError, Digester},
     errors::{OciDistributionError, Result},
     transport, Reference,
 };
@@ -358,8 +358,8 @@ impl Blob {
             ));
         }
 
-        for value in digest_headers(headers, Some(digest))? {
-            if value != digest {
+        for value in checked_digest_headers(headers, Some(digest))? {
+            if value.as_str() != digest {
                 self.observe_digest(value)?;
             }
         }
@@ -376,7 +376,8 @@ impl Blob {
         Ok(())
     }
 
-    fn observe_digest(&mut self, header: &str) -> Result<()> {
+    fn observe_digest(&mut self, claim: ExpectedDigest<'_>) -> Result<()> {
+        let header = claim.as_str();
         if self.header_digests.iter().any(|(known, _)| known == header) {
             return Ok(());
         }
@@ -384,12 +385,12 @@ impl Blob {
             || self
                 .header_digests
                 .iter()
-                .any(|(known, _)| known.split(':').next() == header.split(':').next())
+                .any(|(_, digester)| claim.same_algorithm(digester))
         {
             return Err(invalid_blob("blob digest header changed across attempts"));
         }
         self.header_digests
-            .push((header.to_owned(), Digester::new(header)?));
+            .push((header.to_owned(), claim.digester()));
         Ok(())
     }
 
@@ -501,4 +502,48 @@ fn http_dates_match_utc_and_curl_two_digit_years() {
             expected.parse::<jiff::Timestamp>().unwrap()
         );
     }
+}
+
+#[test]
+fn recovery_retains_independent_algorithms_across_attempts() {
+    use sha2::Digest as _;
+
+    let body = b"blob recovery";
+    let expected = crate::sha256_digest(body);
+    let sha384 = format!("sha384:{}", hex::encode(sha2::Sha384::digest(body)));
+    let sha512 = format!("sha512:{}", hex::encode(sha2::Sha512::digest(body)));
+    let response = |claims: &[&str]| {
+        let mut response = transport::Response::new(transport::Body::from_bytes(body.to_vec()));
+        for value in claims {
+            response
+                .headers_mut()
+                .append(crate::digest::DOCKER_DIGEST_HEADER, value.parse().unwrap());
+        }
+        response
+    };
+    let mut blob = Blob::new(ExpectedDigest::new(&expected).unwrap(), None);
+    blob.admit_response(&response(&[&sha384, &sha512, &sha384]), &expected, false)
+        .unwrap();
+    assert_eq!(blob.header_digests.len(), 2);
+    blob.offset = 1;
+    blob.admit_response(&response(&[&sha512, &sha384]), &expected, false)
+        .unwrap();
+    assert_eq!(blob.header_digests.len(), 2);
+    let changed = format!("sha384:{}", "0".repeat(96));
+    assert!(matches!(
+        blob.admit_response(&response(&[&changed]), &expected, false),
+        Err(OciDistributionError::SpecViolationError(message))
+            if message == "blob digest header changed across attempts"
+    ));
+    blob.digester.update(body);
+    for (_, digester) in &mut blob.header_digests {
+        digester.update(body);
+    }
+    blob.verify(&expected).unwrap();
+
+    let mut late = Blob::new(ExpectedDigest::new(&expected).unwrap(), None);
+    late.offset = 1;
+    assert!(late
+        .admit_response(&response(&[&sha384]), &expected, false)
+        .is_err());
 }

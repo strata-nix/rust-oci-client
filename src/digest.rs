@@ -80,7 +80,7 @@ impl<'a> Digest<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Algorithm {
     Sha256,
     Sha384,
@@ -131,7 +131,69 @@ impl<'a> ExpectedDigest<'a> {
         self.1.digester()
     }
 
+    pub(crate) fn verify(self, body: &[u8]) -> Result<String> {
+        let mut digester = self.digester();
+        digester.update(body);
+        let actual = digester.finalize();
+        tracing::debug!(hex = %actual, "Computed digest of payload");
+        if actual != self.0 {
+            return Err(DigestError::VerificationError {
+                expected: self.0.to_owned(),
+                actual,
+            });
+        }
+        Ok(actual)
+    }
+
+    pub(crate) fn same_algorithm(self, digester: &Digester) -> bool {
+        matches!(
+            (self.1, digester),
+            (Algorithm::Sha256, Digester::Sha256(_))
+                | (Algorithm::Sha384, Digester::Sha384(_))
+                | (Algorithm::Sha512, Digester::Sha512(_))
+        )
+    }
+
     pub(crate) fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+/// An owned SHA-256 identity for requests that outlive their input.
+#[derive(Debug)]
+pub struct Sha256Digest(String);
+
+impl Sha256Digest {
+    /// Admit exactly 64 lowercase hexadecimal digits without the algorithm prefix.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        Algorithm::Sha256
+            .valid_encoding(hex)
+            .then(|| Self(format!("sha256:{hex}")))
+    }
+
+    /// Format a binary SHA-256 hash as a canonical OCI digest.
+    pub fn from_hash(hash: &[u8; 32]) -> Self {
+        use std::fmt::Write;
+        let mut value = String::with_capacity(71);
+        value.push_str("sha256:");
+        for byte in hash {
+            write!(value, "{byte:02x}").unwrap();
+        }
+        Self(value)
+    }
+
+    /// Borrow the admitted digest for a transfer.
+    pub fn expected(&self) -> ExpectedDigest<'_> {
+        ExpectedDigest(&self.0, Algorithm::Sha256)
+    }
+
+    /// Borrow the canonical OCI spelling.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Take the canonical OCI spelling.
+    pub fn into_string(self) -> String {
         self.0
     }
 }
@@ -186,10 +248,6 @@ pub(crate) enum Digester {
 }
 
 impl Digester {
-    pub fn new(digest: &str) -> Result<Self> {
-        Ok(Digest::new(digest)?.supported_algorithm()?.digester())
-    }
-
     pub fn update(&mut self, data: impl AsRef<[u8]>) {
         match self {
             Self::Sha256(d) => d.update(data),
@@ -213,6 +271,14 @@ pub(crate) fn digest_headers<'a>(
     headers: &'a HeaderMap,
     expected: Option<&str>,
 ) -> Result<impl Iterator<Item = &'a str> + Clone + use<'a>> {
+    Ok(checked_digest_headers(headers, expected)?.map(ExpectedDigest::as_str))
+}
+
+// Keep the admitted algorithm with each claim for full-body verification.
+pub(crate) fn checked_digest_headers<'a>(
+    headers: &'a HeaderMap,
+    expected: Option<&str>,
+) -> Result<impl Iterator<Item = ExpectedDigest<'a>> + Clone + use<'a>> {
     let mut values = [None; 3];
     let mut count = 0;
     for header in headers.get_all(DOCKER_DIGEST_HEADER) {
@@ -221,27 +287,24 @@ pub(crate) fn digest_headers<'a>(
             continue;
         }
         let parsed = Digest::new(value)?;
-        parsed.validate()?;
-        let same_algorithm = |other: &&str| {
-            other
-                .split_once(':')
-                .is_some_and(|(alg, _)| alg == parsed.algorithm)
-        };
+        let checked = ExpectedDigest(value, parsed.validate()?);
         if let Some(previous) = values[..count]
             .iter()
             .flatten()
             .copied()
-            .find(same_algorithm)
+            .find(|previous: &ExpectedDigest<'_>| previous.1 == checked.1)
         {
-            if previous == value {
+            if previous.as_str() == value {
                 continue;
             }
             return Err(DigestError::VerificationError {
-                expected: previous.into(),
+                expected: previous.as_str().into(),
                 actual: value.into(),
             });
         }
-        if let Some(reference) = expected.filter(same_algorithm) {
+        // Compare the complete algorithm prefix, including the separator.
+        let prefix = &value[..=parsed.algorithm.len()];
+        if let Some(reference) = expected.filter(|s| s.starts_with(prefix)) {
             if reference != value {
                 return Err(DigestError::VerificationError {
                     expected: reference.into(),
@@ -249,7 +312,7 @@ pub(crate) fn digest_headers<'a>(
                 });
             }
         }
-        values[count] = Some(value);
+        values[count] = Some(checked);
         count += 1;
     }
     Ok(values.into_iter().flatten())
@@ -272,11 +335,11 @@ pub(crate) struct BlobDigests {
 
 impl BlobDigests {
     pub fn new(headers: &HeaderMap, expected: ExpectedDigest<'_>) -> Result<Self> {
-        let claims = digest_headers(headers, Some(expected.as_str()))?;
+        let claims = checked_digest_headers(headers, Some(expected.as_str()))?;
         let mut headers = Vec::new();
         for value in claims {
-            if value != expected.as_str() {
-                headers.push((Digester::new(value)?, value.to_owned()));
+            if value.as_str() != expected.as_str() {
+                headers.push((value.digester(), value.as_str().to_owned()));
             }
         }
         Ok(Self {
@@ -407,6 +470,61 @@ mod tests {
         assert!(digest_headers(&headers, None).is_err());
         headers.insert(DOCKER_DIGEST_HEADER, "sha256:short".parse().unwrap());
         assert!(digest_headers(&headers, None).is_err());
+    }
+
+    #[test]
+    fn owned_sha256_preserves_canonical_text_and_borrows_it_for_transfer() {
+        let hex = "af".repeat(32);
+        let digest = Sha256Digest::from_hex(&hex).unwrap();
+        assert_eq!(
+            digest.as_str(),
+            Sha256Digest::from_hash(&[0xaf; 32]).as_str()
+        );
+        assert_eq!(
+            digest.expected().as_str().as_ptr(),
+            digest.as_str().as_ptr()
+        );
+        assert_eq!(digest.into_string(), format!("sha256:{hex}"));
+        for bad in [&hex[1..], &hex.to_uppercase(), &format!("sha256:{hex}")] {
+            assert!(Sha256Digest::from_hex(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn independent_algorithms_verify_the_complete_body() {
+        let body = b"independent blob claims";
+        let sha = sha256_digest(body);
+        let sha384 = format!("sha384:{}", hex::encode(sha2::Sha384::digest(body)));
+        let sha512 = format!("sha512:{}", hex::encode(sha2::Sha512::digest(body)));
+        let mut headers = HeaderMap::new();
+        for value in [&sha384, &sha, &sha512, &sha384] {
+            headers.append(DOCKER_DIGEST_HEADER, value.parse().unwrap());
+        }
+        let claims = checked_digest_headers(&headers, Some(&sha)).unwrap();
+        assert_eq!(claims.clone().count(), 3);
+        for claim in claims {
+            assert_eq!(claim.verify(body).unwrap(), claim.as_str());
+            assert!(matches!(
+                claim.verify(b"different blob"),
+                Err(DigestError::VerificationError { expected, .. })
+                    if expected == claim.as_str()
+            ));
+        }
+        let mut checks = BlobDigests::new(&headers, ExpectedDigest::new(&sha).unwrap()).unwrap();
+        assert_eq!(checks.headers.len(), 2);
+        checks.update(body);
+        checks.verify().unwrap();
+
+        headers.insert(
+            DOCKER_DIGEST_HEADER,
+            format!("sha384:{}", "0".repeat(96)).parse().unwrap(),
+        );
+        let mut checks = BlobDigests::new(&headers, ExpectedDigest::new(&sha).unwrap()).unwrap();
+        checks.update(body);
+        assert!(
+            matches!(checks.verify(), Err(DigestError::VerificationError { expected, .. })
+            if expected == format!("sha384:{}", "0".repeat(96)))
+        );
     }
 
     #[test]

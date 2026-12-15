@@ -27,10 +27,13 @@ use tracing::{debug, warn};
 use url::Url;
 
 pub use crate::blob::*;
-pub use crate::digest::{ExpectedDigest, Sha256Manifest};
+pub use crate::digest::{ExpectedDigest, Sha256Digest, Sha256Manifest};
 pub use crate::types::*;
 
-use crate::digest::{digest_headers, partial_blob_header, validate_digest, BlobDigests, Digester};
+use crate::digest::{
+    checked_digest_headers, digest_headers, partial_blob_header, validate_digest, BlobDigests,
+    Digester,
+};
 use crate::errors::*;
 use crate::manifest::{
     ImageIndexEntry, OciImageIndex, OciImageManifest, OciManifest, Versioned,
@@ -1367,24 +1370,37 @@ impl Client {
             return Err(response_error(res, &url).await);
         }
         let (parts, body) = res.into_parts();
-        let mut headers = digest_headers(&parts.headers, image.digest())?;
+        let mut headers = checked_digest_headers(&parts.headers, image.digest())?;
         if matches!(selection, ManifestDigest::RequireSha256) {
-            let mut claims = image.digest().into_iter().chain(headers.clone()).peekable();
+            let mut claims = image
+                .digest()
+                .into_iter()
+                .chain(headers.clone().map(ExpectedDigest::as_str))
+                .peekable();
             if claims.peek().is_some() && !claims.any(|d| d.starts_with("sha256:")) {
                 return Err(DigestError::MissingSha256.into());
             }
         }
         let prefer_sha256 = !matches!(selection, ManifestDigest::Canonical);
         let body = transport::collect_metadata(body).await?;
-        let mut digest = validate_digest(&body, headers.next().map(str::to_owned), image.digest())?;
+        let mut digest = match headers.next() {
+            Some(first) => {
+                // Verify a distinct pin first, retaining the registry's canonical claim.
+                if let Some(pin) = image.digest().filter(|pin| *pin != first.as_str()) {
+                    validate_digest(&body, None, Some(pin))?;
+                }
+                first.verify(&body)?
+            }
+            None => validate_digest(&body, None, image.digest())?,
+        };
         if prefer_sha256 && !digest.starts_with("sha256:") {
             if let Some(pin) = image.digest().filter(|d| d.starts_with("sha256:")) {
                 digest = pin.to_owned();
             }
         }
         for value in headers {
-            if Some(value) != image.digest() {
-                let verified = validate_digest(&body, None, Some(value))?;
+            if Some(value.as_str()) != image.digest() {
+                let verified = value.verify(&body)?;
                 if prefer_sha256 && verified.starts_with("sha256:") {
                     digest = verified;
                 }
@@ -2026,9 +2042,9 @@ impl Client {
             .await?;
 
         if res.status() == StatusCode::CREATED {
-            for value in digest_headers(res.headers(), Some(&manifest_hash))? {
-                if value != manifest_hash {
-                    validate_digest(&body, None, Some(value))?;
+            for value in checked_digest_headers(res.headers(), Some(&manifest_hash))? {
+                if value.as_str() != manifest_hash {
+                    value.verify(&body)?;
                 }
             }
         }
